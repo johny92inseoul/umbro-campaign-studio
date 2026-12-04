@@ -1205,40 +1205,84 @@ if st.button(btn_label, type="primary"):
         ])
         label_prefix = f"{ts}_{st.session_state.session_id}_{uniq}_{base_prefix}"
 
+        api_key = resolve_api_key()
+        analyzed_poses: list[dict] = []
+        extended_suggestions: list[dict] = []
+
+        # 1단계: 첨부된 포즈 레퍼런스가 있다면 각 이미지의 고유 앵글·구도·포징을 개별 분석
+        if selected_poses:
+            with st.spinner(f"첨부된 포즈 레퍼런스 {len(selected_poses)}장의 고유 카메라 앵글과 구도를 개별 분석 중입니다..."):
+                try:
+                    pose_analysis = analyze_pose_references(
+                        pose_paths=[str(p) for p in selected_poses],
+                        api_key=api_key,
+                        vision_model_id=vision_model_id,
+                    )
+                    analyzed_poses = pose_analysis.get("poses", [])
+                    extended_suggestions = pose_analysis.get("extended_suggestions", [])
+                except Exception as e:
+                    st.warning(f"포즈 레퍼런스 사전 분석 중 경미한 오류 (기본 순환 매칭으로 진행): {e}")
+
         progress_bar = st.progress(0)
         status_box = st.empty()
         generated_batch = []
 
         for idx in range(1, num_images + 1):
-            status_box.info(f"{num_images}장 중 {idx}번째 컷 생성 중... (엔진: {model_id})")
-
-            # 컷마다 포즈 레퍼런스 고착을 막기 위해:
-            # 홀수 컷(1,3,5)은 포즈 레퍼런스 중 1장만 순환 참고, 짝수 컷(2,4,6)은 이미지 없이 텍스트 앵글 디렉션만으로 자유 창작
+            # 2단계: 각 컷(idx)에 서로 다른 포즈 레퍼런스 1장 + 해당 이미지의 분석된 앵글 명세를 1:1 매핑
             active_pose_paths: list[Path] = []
+            assigned_spec: dict | None = None
+
             if selected_poses:
-                if idx % 2 == 1:
-                    picked_pose = selected_poses[((idx - 1) // 2) % len(selected_poses)]
-                    active_pose_paths = [picked_pose]
+                if idx <= len(selected_poses):
+                    # 1번~N번 컷은 각 레퍼런스 이미지의 고유 앵글을 1:1로 전담
+                    p_idx = idx - 1
+                    active_pose_paths = [selected_poses[p_idx]]
+                    if p_idx < len(analyzed_poses):
+                        assigned_spec = analyzed_poses[p_idx]
+                else:
+                    # 업로드한 포즈 레퍼런스 장수보다 더 많은 컷을 생성할 때는
+                    # 분석된 무드를 바탕으로 AI가 도출한 확장 앵글(탑뷰/로우앵글 등) 제안 적용
+                    ext_idx = idx - len(selected_poses) - 1
+                    if ext_idx < len(extended_suggestions):
+                        ext_item = extended_suggestions[ext_idx]
+                        assigned_spec = {
+                            "file_name": "AI Extended Angle Proposal (Based on Uploaded Vibe)",
+                            "camera_angle": ext_item.get("camera_angle", "Complementary high/low editorial angle"),
+                            "framing_and_depth": "Dynamic multi-depth editorial framing distinct from previous cuts",
+                            "group_formation_and_poses": ext_item.get("group_formation_and_poses", "Fresh crew formation matching uploaded energy"),
+                            "creative_twist_for_target": "Combine the vibe of the uploaded references with this new camera angle",
+                        }
+                    else:
+                        p_idx = (idx - 1) % len(selected_poses)
+                        active_pose_paths = [selected_poses[p_idx]]
+                        if p_idx < len(analyzed_poses):
+                            base_spec = dict(analyzed_poses[p_idx])
+                            base_spec["creative_twist_for_target"] = (
+                                "Re-shoot this reference's energy from a noticeably higher or lower camera angle with new body interactions."
+                            )
+                            assigned_spec = base_spec
+
+            angle_label = assigned_spec.get("camera_angle", "") if assigned_spec else ""
+            status_box.info(
+                f"{num_images}장 중 {idx}번째 컷 생성 중... "
+                f"{f'(적용 앵글: {angle_label[:45]}...)' if angle_label else ''}"
+            )
 
             step_labeled_imgs = base_labeled_imgs + [
-                ("POSE & VIBE INSPIRATION (Mood Only - Vary Camera Angle & Formation)", str(p))
+                ("ASSIGNED POSE & ANGLE REFERENCE (Apply This Specific Angle & Vibe)", str(p))
                 for p in active_pose_paths
             ]
             step_all_imgs = [p for _, p in step_labeled_imgs]
 
             if st.session_state.prompt_manually_edited and st.session_state.prompt_editor_text.strip():
                 prompt = st.session_state.prompt_editor_text.strip()
-                angle_hints = [
-                    "High-angle top-down bird's-eye camera perspective looking down at the group",
-                    "Dramatic low-angle wide-angle shot looking upward from floor level",
-                    "Dynamic walking/candid motion shot from a diagonal perspective",
-                    "Tight layered medium-closeup group shot with foreground/background depth",
-                    "Multi-level staggered heights (sitting, crouching, standing) with tilted framing",
-                    "Wide-angle perspective with 1-2 models close to the lens and others spread behind",
-                ]
-                chosen_angle = angle_hints[(idx - 1) % len(angle_hints)]
-                if num_images > 1:
-                    prompt += f"\n\n[Cut {idx}/{num_images} Mandatory Camera & Pose Direction: {chosen_angle}. Do NOT repeat the same eye-level static layout.]"
+                if assigned_spec:
+                    prompt += (
+                        f"\n\n[컷 {idx}/{num_images} 배정된 레퍼런스 앵글 분석 ({assigned_spec.get('file_name', '')}): "
+                        f"카메라 앵글={assigned_spec.get('camera_angle', '')}, "
+                        f"구도/포징={assigned_spec.get('group_formation_and_poses', '')} — "
+                        f"이 앵글감을 살려 새로운 화보 컷으로 연출하세요.]"
+                    )
             else:
                 prompt = build_campaign_prompt(
                     model_names=[p.stem for p in selected_models],
@@ -1260,9 +1304,9 @@ if st.button(btn_label, type="primary"):
                     extracted_elements=st.session_state.extracted_elements,
                     work_mode=work_mode,
                     prompt_lang=prompt_lang,
+                    assigned_pose_spec=assigned_spec,
                 )
             try:
-                api_key = resolve_api_key()
                 saved_path = generate_campaign_image(
                     prompt=prompt,
                     image_paths=step_all_imgs,
@@ -1294,7 +1338,6 @@ if st.button(btn_label, type="primary"):
                 st.error(f"{idx}번째 컷 생성 중 오류: {e}")
 
             progress_bar.progress(idx / num_images)
-
 
 
         status_box.success(f"총 {len(generated_batch)}장 생성 완료! 저장 위치: {outputs_dir}")
