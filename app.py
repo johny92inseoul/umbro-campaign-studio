@@ -1463,34 +1463,94 @@ if generated_batch:
 
 st.divider()
 
-st.subheader("이번 세션 생성 히스토리")
+st.divider()
+hist_head_col1, hist_head_col2 = st.columns([3, 1])
+with hist_head_col1:
+    st.subheader("생성 아카이브 및 과거 기록 복구")
+with hist_head_col2:
+    all_existing_pngs = recover_untracked_outputs(outputs_dir)
+    if all_existing_pngs:
+        st.download_button(
+            label="전체 결과·프롬프트 ZIP 백업",
+            data=create_full_backup_zip(outputs_dir),
+            file_name=f"umbro_studio_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.zip",
+            mime="application/zip",
+            use_container_width=True,
+        )
 
-session_outputs = [Path(p) for p in st.session_state.history if Path(p).exists()]
+archive_records = load_archive_records()
 
-if session_outputs:
+if archive_records:
+    st.caption(f"총 {len(archive_records)}개의 작업 세트가 기록되어 있습니다. 원하는 기록을 불러와 프롬프트와 레퍼런스를 재사용할 수 있습니다.")
+    for rec in archive_records[:10]:
+        valid_outs = [p for p in rec.get("outputs", []) if Path(p).exists()]
+        title_str = f"[{rec.get('created_at', '')}] 엔진: {rec.get('model_id', '')} | 결과 {len(valid_outs)}장"
+        with st.expander(title_str, expanded=False):
+            r_col1, r_col2 = st.columns([2, 1])
+            with r_col1:
+                st.markdown("**사용된 최종 프롬프트**")
+                st.code(rec.get("prompt", ""), language="text")
+                if st.button("이 프롬프트로 편집창 복원", key=f"restore_prompt_{rec['id']}"):
+                    st.session_state.prompt_editor_text = rec.get("prompt", "")
+                    st.session_state.prompt_manually_edited = True
+                    st.session_state.product_notes_input = rec.get("product_notes", "")
+                    st.success("프롬프트와 제품 메모가 상단 편집창에 복원되었습니다! 레퍼런스 이미지를 확인 후 바로 생성할 수 있습니다.")
+                    st.rerun()
 
-    hist_cols = st.columns(4)
+            with r_col2:
+                st.markdown("**당시 사용한 레퍼런스 원본**")
+                all_saved_refs = (
+                    rec.get("ref_models", [])
+                    + rec.get("ref_products", [])
+                    + rec.get("ref_bgs", [])
+                    + rec.get("ref_poses", [])
+                )
+                existing_refs = [p for p in all_saved_refs if Path(p).exists()]
+                if existing_refs:
+                    st.image(existing_refs, width=85)
+                else:
+                    st.caption("보관된 레퍼런스 파일이 없습니다.")
 
-    for i, out_file in enumerate(session_outputs[:16]):
+            if valid_outs:
+                st.markdown("**생성된 결과 이미지**")
+                out_cols = st.columns(min(len(valid_outs), 4))
+                for i, out_p in enumerate(valid_outs):
+                    with out_cols[i % len(out_cols)]:
+                        p_obj = Path(out_p)
+                        st.image(str(p_obj), caption=p_obj.name, use_container_width=True)
+                        st.download_button(
+                            label="다운로드",
+                            data=p_obj.read_bytes(),
+                            file_name=p_obj.name,
+                            mime="image/png",
+                            key=f"arc_dl_{rec['id']}_{i}_{p_obj.name}",
+                        )
 
-        with hist_cols[i % 4]:
+# 메타데이터 기록 이전이거나 디스크에만 남아있는 과거 이미지 자동 복구 표시
+tracked_paths = {
+    str(Path(p).resolve())
+    for rec in archive_records
+    for p in rec.get("outputs", [])
+    if Path(p).exists()
+}
+recovered_only = [
+    p for p in recover_untracked_outputs(outputs_dir)
+    if str(p.resolve()) not in tracked_paths
+]
 
-            st.image(str(out_file), caption=out_file.name, use_container_width=True)
-
-            st.download_button(
-
-                label="저장",
-
-                data=out_file.read_bytes(),
-
-                file_name=out_file.name,
-
-                mime="image/png",
-
-                key=f"hist_dl_{st.session_state.session_id}_{i}_{out_file.name}",
-
-            )
-
-else:
-
-    st.caption("아직 이번 세션에서 생성된 이미지가 없습니다.")
+if recovered_only:
+    with st.expander(f"디스크에서 자동 복구된 이전 생성 이미지 ({len(recovered_only)}장)", expanded=True):
+        st.caption("이전 세션에서 생성되어 서버 폴더(./outputs)에 남아있던 이미지들입니다.")
+        rec_cols = st.columns(4)
+        for i, out_file in enumerate(recovered_only[:20]):
+            with rec_cols[i % 4]:
+                st.image(str(out_file), caption=out_file.name, use_container_width=True)
+                st.download_button(
+                    label="저장",
+                    data=out_file.read_bytes(),
+                    file_name=out_file.name,
+                    mime="image/png",
+                    key=f"rec_dl_{i}_{out_file.name}",
+                )
+elif not archive_records:
+    st.caption("아직 저장된 생성 기록이 없습니다.")
