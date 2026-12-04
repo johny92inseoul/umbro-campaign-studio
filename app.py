@@ -36,60 +36,70 @@ st.set_page_config(page_title="Umbro Campaign Studio", layout="wide")
 
 def enable_shortcut_paste_bridge() -> None:
     """
-    별도 버튼 없이 Ctrl+V / Cmd+V 단축키로 클립보드 이미지를
-    마지막으로 클릭한 섹션의 st.file_uploader에 1회만 정확히 주입합니다.
+    클릭 없이 마우스 커서만 업로드 영역(또는 해당 섹션) 위에 올린 상태에서
+    Ctrl+V / Cmd+V 단축키로 클립보드 이미지를 1회만 정확히 주입합니다.
     """
     components.html(
         """
         <script>
         (function() {
             const parentDoc = window.parent.document;
-            if (parentDoc.__umbroShortcutPasteV2) return;
-            parentDoc.__umbroShortcutPasteV2 = true;
+            if (parentDoc.__umbroShortcutPasteV3) return;
+            parentDoc.__umbroShortcutPasteV3 = true;
 
-            let activeUploader = null;
+            let mouseX = -1;
+            let mouseY = -1;
 
             function getAllUploaders() {
                 return Array.from(parentDoc.querySelectorAll('[data-testid="stFileUploader"]'));
             }
 
-            // 사용자가 클릭한 위치에서 가장 가까운 업로더 기억
-            parentDoc.addEventListener('mousedown', function(e) {
-                const directUp = e.target.closest('[data-testid="stFileUploader"]');
-                if (directUp) {
-                    activeUploader = directUp;
-                    return;
-                }
-                const uploaders = getAllUploaders();
-                if (!uploaders.length) return;
-                let best = null;
-                let bestDist = Infinity;
-                uploaders.forEach(u => {
-                    const rect = u.getBoundingClientRect();
-                    const cx = rect.left + rect.width / 2;
-                    const cy = rect.top + rect.height / 2;
-                    const dist = Math.hypot(e.clientX - cx, e.clientY - cy);
-                    if (dist < bestDist) {
-                        bestDist = dist;
-                        best = u;
-                    }
-                });
-                if (best) activeUploader = best;
+            // 마우스 커서 위치 실시간 추적
+            parentDoc.addEventListener('mousemove', function(e) {
+                mouseX = e.clientX;
+                mouseY = e.clientY;
             }, true);
+
+            // 현재 마우스 커서 위치에 해당하는 가장 가까운 업로더 찾기
+            function findUploaderUnderCursor() {
+                const uploaders = getAllUploaders();
+                if (!uploaders.length) return null;
+
+                if (mouseX >= 0 && mouseY >= 0) {
+                    // 1순위: 마우스 커서가 업로더 박스 내부에 직접 올라가 있는 경우
+                    for (const u of uploaders) {
+                        const r = u.getBoundingClientRect();
+                        if (mouseX >= r.left && mouseX <= r.right && mouseY >= r.top && mouseY <= r.bottom) {
+                            return u;
+                        }
+                    }
+                    // 2순위: 커서가 업로드 박스 바깥(해당 섹션의 제목/메모 주변)에 있는 경우 가장 가까운 업로더 선택
+                    let best = null;
+                    let bestDist = Infinity;
+                    for (const u of uploaders) {
+                        const r = u.getBoundingClientRect();
+                        const cx = r.left + r.width / 2;
+                        const cy = r.top + r.height / 2;
+                        const dist = Math.hypot(mouseX - cx, mouseY - cy);
+                        if (dist < bestDist) {
+                            bestDist = dist;
+                            best = u;
+                        }
+                    }
+                    if (best) return best;
+                }
+
+                // 마우스 이동 기록이 없으면 기본값 2번(제품 레퍼런스, 인덱스 2)
+                return uploaders[2] || uploaders[0];
+            }
 
             parentDoc.addEventListener('paste', function(e) {
                 const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
                 if (tag === 'input' || tag === 'textarea') return;
 
-                // 1) 이미 Streamlit 기본 file_uploader 내부에 포커스가 있다면 내장 기능에 맡기고 중복 실행 방지
-                if (e.target && e.target.closest('[data-testid="stFileUploader"]')) {
-                    return;
-                }
-
                 const clipboardData = e.clipboardData || window.parent.clipboardData;
                 if (!clipboardData || !clipboardData.items) return;
 
-                // 2) 클립보드에 이미지와 파일 참조가 동시에 있을 때 첫 번째 이미지 1개만 추출
                 let singleImageFile = null;
                 for (let i = 0; i < clipboardData.items.length; i++) {
                     const item = clipboardData.items[i];
@@ -106,19 +116,16 @@ def enable_shortcut_paste_bridge() -> None:
 
                 if (!singleImageFile) return;
 
-                const uploaders = getAllUploaders();
-                if (!uploaders.length) return;
-
-                // 마지막 클릭 섹션 우선, 없으면 기본값은 2번(제품 레퍼런스, 인덱스 2)
-                const targetUploader = (activeUploader && parentDoc.body.contains(activeUploader))
-                    ? activeUploader
-                    : (uploaders[2] || uploaders[0]);
+                const targetUploader = findUploaderUnderCursor();
+                if (!targetUploader) return;
 
                 const fileInput = targetUploader.querySelector('input[type="file"]');
                 if (!fileInput) return;
 
+                // Streamlit 기본 업로더의 중복 paste 이벤트 차단
                 e.preventDefault();
                 e.stopPropagation();
+                e.stopImmediatePropagation();
 
                 const dt = new DataTransfer();
                 dt.items.add(singleImageFile);
