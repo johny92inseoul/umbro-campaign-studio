@@ -2,8 +2,11 @@ import os
 import re
 import uuid
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
+from PIL import Image
 import streamlit as st
+from streamlit_paste_button import paste_image_button
 from prompt_builder import (
     analyze_product_artwork_items,
     build_campaign_prompt,
@@ -79,6 +82,20 @@ if "extracted_elements" not in st.session_state:
     st.session_state.extracted_elements = []
 if "user_api_key" not in st.session_state:
     st.session_state.user_api_key = ""
+if "pasted_files" not in st.session_state:
+    st.session_state.pasted_files = {
+        "models": [],
+        "products": [],
+        "backgrounds": [],
+        "poses": [],
+    }
+if "pasted_hashes" not in st.session_state:
+    st.session_state.pasted_hashes = {
+        "models": set(),
+        "products": set(),
+        "backgrounds": set(),
+        "poses": set(),
+    }
 
 st.title("Umbro Campaign Studio")
 st.caption("다중 레퍼런스(모델·제품·배경·포즈)와 개별 아트웍·디테일 추출을 결합해 캠페인 컷을 생성합니다.")
@@ -101,7 +118,7 @@ with st.sidebar:
     asset_root_str = st.text_input(
         "레퍼런스 기준 폴더 경로",
         value="./reference",
-        help="클라우드/로컬 상대경로 기준입니다. 레퍼런스는 아래 항목별 업로더로도 바로 추가할 수 있습니다.",
+        help="클라우드/로컬 상대경로 기준입니다. 레퍼런스는 아래 항목별 업로더/붙여넣기로도 바로 추가할 수 있습니다.",
     )
     output_dir_str = st.text_input(
         "결과물 저장 폴더 경로",
@@ -155,14 +172,70 @@ def save_uploaded_files(uploaded_list, category_name: str) -> list[Path]:
     return saved_paths
 
 
-def combine_sources(folder_selected: list[Path], uploaded_files, category_name: str) -> list[Path]:
+def register_pasted_image(paste_result, category_name: str) -> None:
+    """클립보드로 붙여넣은 PIL 이미지를 중복 없이 PNG로 저장해 세션 목록에 추가"""
+    if paste_result is None or paste_result.image_data is None:
+        return
+
+    buf = BytesIO()
+    paste_result.image_data.convert("RGB").save(buf, format="PNG")
+    raw_bytes = buf.getvalue()
+    img_hash = hash(raw_bytes)
+
+    if img_hash in st.session_state.pasted_hashes[category_name]:
+        return
+
+    cat_dir = session_upload_root / category_name
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    idx = len(st.session_state.pasted_files[category_name]) + 1
+    dest = cat_dir / f"{st.session_state.session_id}_pasted_{category_name}_{idx:02d}.png"
+    dest.write_bytes(raw_bytes)
+
+    st.session_state.pasted_hashes[category_name].add(img_hash)
+    st.session_state.pasted_files[category_name].append(str(dest))
+
+
+def render_paste_controls(category_name: str, button_label: str) -> list[Path]:
+    """붙여넣기 버튼 + 붙여넣은 이미지 초기화 버튼 렌더링"""
+    p_col1, p_col2 = st.columns([3, 1])
+    with p_col1:
+        paste_res = paste_image_button(
+            label=button_label,
+            key=f"paste_btn_{category_name}",
+            errors="ignore",
+        )
+        register_pasted_image(paste_res, category_name)
+    with p_col2:
+        pasted_list = st.session_state.pasted_files[category_name]
+        if pasted_list and st.button("붙여넣기 비우기", key=f"clear_paste_{category_name}"):
+            st.session_state.pasted_files[category_name] = []
+            st.session_state.pasted_hashes[category_name] = set()
+            st.rerun()
+
+    return [Path(p) for p in st.session_state.pasted_files[category_name] if Path(p).exists()]
+
+
+def combine_sources(
+    folder_selected: list[Path],
+    uploaded_files,
+    pasted_paths: list[Path],
+    category_name: str,
+) -> list[Path]:
     combined: list[Path] = list(folder_selected)
     seen = {str(p.resolve()) if p.exists() else str(p) for p in combined}
+
     for up_path in save_uploaded_files(uploaded_files, category_name):
         key = str(up_path.resolve()) if up_path.exists() else str(up_path)
         if key not in seen:
             seen.add(key)
             combined.append(up_path)
+
+    for p_path in pasted_paths:
+        key = str(p_path.resolve()) if p_path.exists() else str(p_path)
+        if key not in seen:
+            seen.add(key)
+            combined.append(p_path)
+
     return combined
 
 
@@ -174,19 +247,20 @@ pose_files = list_all_images(poses_dir)
 col1, col2 = st.columns(2)
 
 with col1:
-    st.subheader("1. 모델 레퍼런스 (선택 + 업로드)")
+    st.subheader("1. 모델 레퍼런스 (선택 · 업로드 · 붙여넣기)")
     selected_models_folder = st.multiselect(
         "폴더 내 모델 레퍼런스 선택",
         options=model_files,
         format_func=lambda p: format_rel(p, models_dir),
     )
     uploaded_models = st.file_uploader(
-        "또는 모델 이미지 직접 업로드",
+        "모델 이미지 파일 업로드",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_models",
     )
-    selected_models = combine_sources(selected_models_folder, uploaded_models, "models")
+    pasted_models = render_paste_controls("models", "📋 모델 이미지 클립보드 붙여넣기")
+    selected_models = combine_sources(selected_models_folder, uploaded_models, pasted_models, "models")
     if selected_models:
         st.image([str(p) for p in selected_models], width=110)
     model_notes = st.text_area(
@@ -195,19 +269,20 @@ with col1:
         placeholder="예: 20대 후반 남성, 슬림 애슬레틱 체형, 차분한 무표정, 자연스러운 시선",
     )
 
-    st.subheader("3. 배경 컨셉 레퍼런스 (선택 + 업로드)")
+    st.subheader("3. 배경 컨셉 레퍼런스 (선택 · 업로드 · 붙여넣기)")
     selected_bgs_folder = st.multiselect(
         "폴더 내 배경·조명·무드 레퍼런스 선택",
         options=bg_files,
         format_func=lambda p: format_rel(p, bg_dir),
     )
     uploaded_bgs = st.file_uploader(
-        "또는 배경/무드 이미지 직접 업로드",
+        "배경/무드 이미지 파일 업로드",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_bgs",
     )
-    selected_bgs = combine_sources(selected_bgs_folder, uploaded_bgs, "backgrounds")
+    pasted_bgs = render_paste_controls("backgrounds", "📋 배경/무드 이미지 클립보드 붙여넣기")
+    selected_bgs = combine_sources(selected_bgs_folder, uploaded_bgs, pasted_bgs, "backgrounds")
     if selected_bgs:
         st.image([str(p) for p in selected_bgs], width=130)
     bg_notes = st.text_area(
@@ -217,19 +292,20 @@ with col1:
     )
 
 with col2:
-    st.subheader("2. 제품 레퍼런스 (선택/업로드 + 개별 아트웍 추출)")
+    st.subheader("2. 제품 레퍼런스 (선택 · 업로드 · 붙여넣기 + 아트웍 추출)")
     selected_products_folder = st.multiselect(
         "폴더 내 제품 2D CAD·실사·디테일 컷 선택",
         options=product_files,
         format_func=lambda p: format_rel(p, products_dir),
     )
     uploaded_products = st.file_uploader(
-        "또는 제품 CAD·실사·디테일 이미지 직접 업로드",
+        "제품 CAD·실사·디테일 이미지 파일 업로드",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_products",
     )
-    selected_products = combine_sources(selected_products_folder, uploaded_products, "products")
+    pasted_products = render_paste_controls("products", "📋 제품 이미지 클립보드 붙여넣기")
+    selected_products = combine_sources(selected_products_folder, uploaded_products, pasted_products, "products")
     if selected_products:
         st.image([str(p) for p in selected_products], width=120)
 
@@ -237,7 +313,7 @@ with col2:
 
     if st.button("선택한 제품 이미지에서 개별 아트웍·디테일 추출"):
         if not selected_products:
-            st.warning("먼저 제품 이미지를 1장 이상 선택하거나 업로드해 주세요.")
+            st.warning("먼저 제품 이미지를 1장 이상 선택하거나 업로드/붙여넣기 해주세요.")
         else:
             with st.spinner("로고, 엠블럼, 패턴/무늬, 숫자, 텍스트, 패치/디테일을 개별로 선별 중입니다..."):
                 try:
@@ -344,19 +420,20 @@ with col2:
         placeholder="원단 감촉, 톤온톤 대비 강조, 추가 지시사항을 적어주세요.",
     )
 
-    st.subheader("4. 포즈 레퍼런스 (선택 + 업로드)")
+    st.subheader("4. 포즈 레퍼런스 (선택 · 업로드 · 붙여넣기)")
     selected_poses_folder = st.multiselect(
         "폴더 내 포즈·구도 레퍼런스 선택 (선택사항)",
         options=pose_files,
         format_func=lambda p: format_rel(p, poses_dir),
     )
     uploaded_poses = st.file_uploader(
-        "또는 포즈/구도 이미지 직접 업로드",
+        "포즈/구도 이미지 파일 업로드",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_poses",
     )
-    selected_poses = combine_sources(selected_poses_folder, uploaded_poses, "poses")
+    pasted_poses = render_paste_controls("poses", "📋 포즈/구도 이미지 클립보드 붙여넣기")
+    selected_poses = combine_sources(selected_poses_folder, uploaded_poses, pasted_poses, "poses")
     if selected_poses:
         st.image([str(p) for p in selected_poses], width=110)
     pose_notes = st.text_area(
@@ -370,7 +447,7 @@ st.divider()
 if st.button(f"캠페인 이미지 {num_images}장 생성", type="primary"):
     all_imgs = [str(p) for p in (selected_models + selected_products + selected_bgs + selected_poses)]
     if not all_imgs:
-        st.warning("최소 1장 이상의 레퍼런스 이미지를 선택하거나 업로드해 주세요.")
+        st.warning("최소 1장 이상의 레퍼런스 이미지를 선택하거나 업로드/붙여넣기 해주세요.")
     else:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         uniq = uuid.uuid4().hex[:6]
@@ -420,7 +497,6 @@ if st.button(f"캠페인 이미지 {num_images}장 생성", type="primary"):
                 generated_batch.append(saved_path)
                 st.session_state.history.insert(0, saved_path)
             except TypeError:
-                # 기존 image_generator.generate_campaign_image 시그니처가 api_key 인자를 받지 않는 경우 대비
                 if api_key:
                     os.environ["GEMINI_API_KEY"] = api_key
                 saved_path = generate_campaign_image(
@@ -453,7 +529,7 @@ if st.button(f"캠페인 이미지 {num_images}장 생성", type="primary"):
                             data=p_obj.read_bytes(),
                             file_name=p_obj.name,
                             mime="image/png",
-                            key=f"dl_{st.session_state.session_id}_{idx}_{i}_{p_obj.name}",
+                            key=f"dl_{st.session_state.session_id}_{uniq}_{i}_{p_obj.name}",
                         )
 
 st.divider()
