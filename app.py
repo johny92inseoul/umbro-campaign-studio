@@ -10,14 +10,48 @@ from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
 from prompt_builder import (
-    analyze_pose_references,
+    ROLE_KEYS,
     analyze_product_artwork_items,
-    build_campaign_prompt,
+    auto_classify_moodboard_images,
+    build_disentangled_campaign_prompt,
     crop_element_thumbnail,
+    enhance_low_res_product_image,
+    extract_disentangled_attributes,
 )
 from image_generator import generate_campaign_image, get_api_key as _default_get_api_key
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+ROLE_LABELS_KR = {
+    "model": "모델(인물만)",
+    "concept": "컨셉·무드",
+    "background": "배경·공간",
+    "tone": "이미지 톤·색감",
+    "pose": "포즈·앵글",
+}
+
+CONCEPT_PRESETS = [
+    "스트릿 (Streetwear)",
+    "SF · 퓨처리스틱 (Sci-Fi)",
+    "미니멀 (Minimalist)",
+    "맥시멀 · 레이어드 (Maximalist)",
+    "프레피 · 클래식 스포츠 (Preppy)",
+    "아이돌 · K-POP 화보 무드 (Idol Editorial)",
+    "고프코어 · 아웃도어 (Gorpcore)",
+    "빈티지 풋볼 · 블록코어 (Blokecore)",
+]
+
+TONE_PRESETS = [
+    "필름 톤 · 코닥/후지 그레인 (Film Grain)",
+    "빈티지 페이드 톤 (Vintage Faded)",
+    "네거티브 필름 반전 톤 (Negative Tone)",
+    "파시티브 슬라이드 고대비 톤 (Positive Slide)",
+    "지면 인쇄 · 매거진 하프톤 (Editorial Print)",
+    "맑고 쨍한 하이키 톤 (Crisp & Vivid)",
+    "흑백 모노톤 · 하이콘트라스트 (B&W Monochrome)",
+    "차갑고 시네마틱한 블루/그레이 톤 (Cool Cinematic)",
+]
+
 CATEGORY_LABELS = {
     "all": "전체",
     "logo": "로고",
@@ -41,7 +75,7 @@ st.set_page_config(page_title="Umbro Campaign Studio", layout="wide")
 
 def enable_shortcut_paste_bridge() -> None:
     """
-    클릭 없이 마우스 커서만 업로드 영역(또는 해당 섹션) 위에 올린 상태에서
+    클릭 없이 마우스 커서만 업로드 영역(좌측: 제품, 우측: 통합 무드보드) 위에 올린 상태에서
     Ctrl+V / Cmd+V 단축키로 클립보드 이미지를 1회만 정확히 주입합니다.
     """
     components.html(
@@ -49,8 +83,8 @@ def enable_shortcut_paste_bridge() -> None:
         <script>
         (function() {
             const parentDoc = window.parent.document;
-            if (parentDoc.__umbroShortcutPasteV3) return;
-            parentDoc.__umbroShortcutPasteV3 = true;
+            if (parentDoc.__umbroShortcutPasteV4) return;
+            parentDoc.__umbroShortcutPasteV4 = true;
 
             let mouseX = -1;
             let mouseY = -1;
@@ -89,8 +123,8 @@ def enable_shortcut_paste_bridge() -> None:
                     }
                     if (best) return best;
                 }
-
-                return uploaders[2] || uploaders[0];
+                // 기본값은 우측 통합 무드보드 업로더(인덱스 1)
+                return uploaders[1] || uploaders[0];
             }
 
             parentDoc.addEventListener('paste', function(e) {
@@ -188,8 +222,6 @@ if "history" not in st.session_state:
     st.session_state.history = []
 if "product_notes_input" not in st.session_state:
     st.session_state.product_notes_input = ""
-if "analyzed_product_thumbs" not in st.session_state:
-    st.session_state.analyzed_product_thumbs = []
 if "extracted_elements" not in st.session_state:
     st.session_state.extracted_elements = []
 if "user_api_key" not in st.session_state:
@@ -202,8 +234,11 @@ if "prompt_manually_edited" not in st.session_state:
     st.session_state.prompt_manually_edited = False
 if "is_admin" not in st.session_state:
     st.session_state.is_admin = False
+if "moodboard_registry" not in st.session_state:
+    # {path_str: {"roles": {k: bool}, "note": str, "auto_classified": bool}}
+    st.session_state.moodboard_registry = {}
 
-# 사이드바: 화면 모드 전환 및 설정
+# 사이드바: 유저/관리자 모드 및 기본 설정
 with st.sidebar:
     st.header("화면 모드")
     if not st.session_state.is_admin:
@@ -238,7 +273,6 @@ with st.sidebar:
     aspect_ratio = st.selectbox("비율", options=["4:5", "1:1", "3:4", "16:9", "9:16"], index=0)
     num_images = st.slider("한 번에 생성할 장수", min_value=1, max_value=6, value=2)
 
-    # 엔진 및 모델 설정 (유저 모드에서는 자동 권장 엔진 적용, 관리자 모드에서만 노출)
     default_model_id = "gemini-3.1-flash-image" if work_mode == "illustration" else "gemini-nano-banana-2.1"
     default_vision_model = "gemini-3.5-flash-lite"
     asset_root_str = "./reference"
@@ -259,11 +293,10 @@ with st.sidebar:
             model_id = IMAGE_MODEL_PRESETS[selected_preset]
             st.caption(f"적용 모델 ID: `{model_id}`")
 
-        vision_model_id = st.text_input("아트웍 분석 모델 ID", value=default_vision_model)
+        vision_model_id = st.text_input("비전 분석 모델 ID", value=default_vision_model)
         st.caption(f"세션 ID: `{st.session_state.session_id}`")
 
-        has_server_key = bool(get_secret_or_env("GEMINI_API_KEY"))
-        if has_server_key:
+        if bool(get_secret_or_env("GEMINI_API_KEY")):
             st.success("서버 Secrets API 키 연결됨")
         else:
             st.session_state.user_api_key = st.text_input(
@@ -286,16 +319,12 @@ with st.sidebar:
             )
 
 asset_root = Path(asset_root_str.strip() or "./reference")
-models_dir = asset_root / "models"
-products_dir = asset_root / "products"
-bg_dir = asset_root / "backgrounds"
-poses_dir = asset_root / "poses"
 outputs_dir = Path(output_dir_str.strip() or "./outputs")
 session_upload_root = outputs_dir / "_uploads" / st.session_state.session_id
 records_dir = outputs_dir / "_records"
 RECORDS_INDEX_FILE = records_dir / "history_records.json"
 
-for d in [models_dir, products_dir, bg_dir, poses_dir, outputs_dir, session_upload_root, records_dir]:
+for d in [asset_root, outputs_dir, session_upload_root, records_dir]:
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -334,22 +363,6 @@ def create_full_backup_zip(out_dir: Path) -> bytes:
     return buf.getvalue()
 
 
-def list_all_images(folder: Path) -> list[Path]:
-    if not folder.exists():
-        return []
-    return sorted(
-        [p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
-        key=lambda p: str(p).lower(),
-    )
-
-
-def format_rel(path: Path, base: Path) -> str:
-    try:
-        return str(path.relative_to(base))
-    except ValueError:
-        return path.name
-
-
 def save_uploaded_files(uploaded_list, category_name: str) -> list[Path]:
     if not uploaded_list:
         return []
@@ -359,132 +372,51 @@ def save_uploaded_files(uploaded_list, category_name: str) -> list[Path]:
     for uf in uploaded_list:
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(uf.name).name) or "upload.png"
         dest = cat_dir / f"{st.session_state.session_id}_{safe_name}"
-        dest.write_bytes(uf.getbuffer())
+        if not dest.exists():
+            dest.write_bytes(uf.getbuffer())
         saved_paths.append(dest)
     return saved_paths
 
 
-def combine_sources(folder_selected: list[Path], uploaded_files, category_name: str) -> list[Path]:
-    combined: list[Path] = list(folder_selected)
-    seen = {str(p.resolve()) if p.exists() else str(p) for p in combined}
-    for up_path in save_uploaded_files(uploaded_files, category_name):
-        key = str(up_path.resolve()) if up_path.exists() else str(up_path)
-        if key not in seen:
-            seen.add(key)
-            combined.append(up_path)
-    return combined
-
-
-model_files = list_all_images(models_dir)
-product_files = list_all_images(products_dir)
-bg_files = list_all_images(bg_dir)
-pose_files = list_all_images(poses_dir)
-
 is_illus = work_mode == "illustration"
 
-# 상단 타이틀
 st.title("Umbro Campaign Studio")
-if is_admin:
-    st.caption("관리자 모드 — 엔진 제어, 개별 아트웍 크롭 검수, 프롬프트 수동 편집 및 전체 아카이브 복구 기능이 활성화되어 있습니다.")
-else:
-    st.caption("레퍼런스 이미지를 업로드하거나 업로드 박스 위에서 Ctrl+V로 붙여넣어 캠페인 이미지를 생성하세요.")
+st.caption("좌측에 타겟 제품을, 우측 통합 무드보드에 레퍼런스를 한꺼번에 올린 뒤 칩(토글)으로 각 이미지에서 가져올 속성만 정확히 분리 지정하세요.")
 
-col1, col2 = st.columns(2)
+left_col, right_col = st.columns([1, 1.35])
 
-with col1:
-    model_header = (
-        "1. 모델 레퍼런스 (일러스트 변환 시 선택사항)"
-        if is_illus
-        else "1. 모델 레퍼런스"
-    )
-    st.subheader(model_header)
-    selected_models_folder = (
-        st.multiselect(
-            "폴더 내 모델 레퍼런스 선택",
-            options=model_files,
-            format_func=lambda p: format_rel(p, models_dir),
-        )
-        if model_files
-        else []
-    )
-    uploaded_models = st.file_uploader(
-        "모델 이미지 업로드 (커서 올리고 Ctrl+V 가능)",
-        type=["png", "jpg", "jpeg", "webp"],
-        accept_multiple_files=True,
-        key="upload_models",
-    )
-    selected_models = combine_sources(selected_models_folder, uploaded_models, "models")
-    if selected_models:
-        st.image([str(p) for p in selected_models], width=110)
-    model_notes = st.text_area(
-        "모델 메모",
-        height=80,
-        placeholder="예: 20대 후반 남성, 슬림 애슬레틱 체형, 차분한 표정",
-    )
-
-    bg_header = (
-        "3. 화풍·매체 스타일 레퍼런스"
-        if is_illus
-        else "3. 배경 컨셉 레퍼런스"
-    )
-    st.subheader(bg_header)
-    selected_bgs_folder = (
-        st.multiselect(
-            "폴더 내 배경/화풍 레퍼런스 선택",
-            options=bg_files,
-            format_func=lambda p: format_rel(p, bg_dir),
-        )
-        if bg_files
-        else []
-    )
-    uploaded_bgs = st.file_uploader(
-        "배경/화풍 이미지 업로드 (커서 올리고 Ctrl+V 가능)",
-        type=["png", "jpg", "jpeg", "webp"],
-        accept_multiple_files=True,
-        key="upload_bgs",
-    )
-    selected_bgs = combine_sources(selected_bgs_folder, uploaded_bgs, "backgrounds")
-    if selected_bgs:
-        st.image([str(p) for p in selected_bgs], width=130)
-    bg_notes = st.text_area(
-        "화풍 또는 배경·조명 메모",
-        height=80,
-        placeholder=(
-            "예: 수채화 번짐 기법과 거친 수채화지 질감"
-            if is_illus
-            else "예: 해 질 녘 도심 콘크리트 공간, 낮은 자연광과 긴 그림자"
-        ),
-    )
-
-with col2:
-    st.subheader("2. 제품 레퍼런스")
-    selected_products_folder = (
-        st.multiselect(
-            "폴더 내 제품 레퍼런스 선택",
-            options=product_files,
-            format_func=lambda p: format_rel(p, products_dir),
-        )
-        if product_files
-        else []
-    )
+# =========================================================
+# 좌측 영역: 타겟 제품 전용 (저해상도 자동 업스케일링 + 디테일 추출)
+# =========================================================
+with left_col:
+    st.subheader("1. 타겟 제품 (착용·변환 대상)")
     uploaded_products = st.file_uploader(
         "제품 CAD·실사 이미지 업로드 (커서 올리고 Ctrl+V 가능)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
-        key="upload_products",
+        key="upload_products_main",
     )
-    selected_products = combine_sources(selected_products_folder, uploaded_products, "products")
-    if selected_products:
-        st.image([str(p) for p in selected_products], width=120)
+    selected_products = save_uploaded_files(uploaded_products, "products")
 
-    # 관리자 모드에서만 노출되는 세부 아트웍 추출 및 크롭 검수 UI
+    if selected_products:
+        p_cols = st.columns(min(len(selected_products), 3))
+        for i, p_path in enumerate(selected_products):
+            with p_cols[i % len(p_cols)]:
+                st.image(str(p_path), caption=p_path.name, use_container_width=True)
+
+    auto_upscale_lowres = st.checkbox(
+        "저해상도 제품 이미지 자동 선명화 업스케일링 적용",
+        value=True,
+        help="작고 흐릿한 제품 이미지의 로고·패턴·봉제선을 고해상도로 선명하게 보정하여 전달합니다.",
+    )
+
     if is_admin:
         has_real_photo = st.checkbox("실사 또는 디테일 컷 포함", value=True)
-        if st.button("선택한 제품 이미지에서 개별 아트웍·디테일 추출"):
+        if st.button("제품에서 개별 아트웍·디테일 추출", use_container_width=True):
             if not selected_products:
-                st.warning("먼저 제품 이미지를 1장 이상 선택하거나 업로드해 주세요.")
+                st.warning("먼저 제품 이미지를 1장 이상 업로드해 주세요.")
             else:
-                with st.spinner("로고, 엠블럼, 패턴, 디테일을 개별로 선별 중입니다..."):
+                with st.spinner("저해상도 보정 후 로고, 엠블럼, 패턴, 봉제선을 선별 중입니다..."):
                     try:
                         api_key = resolve_api_key()
                         img_paths = [str(p) for p in selected_products]
@@ -495,117 +427,153 @@ with col2:
                             vision_model_id=vision_model_id,
                         )
                         st.session_state.extracted_elements = analysis.get("elements", [])
-                        st.session_state.analyzed_product_thumbs = img_paths
                         if analysis.get("summary") and not st.session_state.product_notes_input.strip():
                             st.session_state.product_notes_input = analysis["summary"]
-                        st.success(f"개별 아트웍·디테일 {len(st.session_state.extracted_elements)}개 추출 완료!")
+                        st.success(f"개별 디테일 {len(st.session_state.extracted_elements)}개 추출 완료!")
                     except Exception as e:
                         st.error(f"아트웍 분석 오류: {e}")
 
         if st.session_state.extracted_elements:
             with st.container(border=True):
-                st.markdown("**추출된 개별 아트웍·디테일 항목 검수**")
-                ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2, 1, 1])
-                with ctrl_col1:
-                    filter_cat = st.selectbox(
-                        "유형 필터",
-                        options=list(CATEGORY_LABELS.keys()),
-                        format_func=lambda k: CATEGORY_LABELS[k],
-                        key="element_category_filter",
-                    )
-                with ctrl_col2:
-                    if st.button("전체 선택"):
-                        for el in st.session_state.extracted_elements:
-                            el["enabled"] = True
-                        st.rerun()
-                with ctrl_col3:
-                    if st.button("전체 해제"):
-                        for el in st.session_state.extracted_elements:
-                            el["enabled"] = False
-                        st.rerun()
-
-                filtered_items = [
-                    el
-                    for el in st.session_state.extracted_elements
-                    if filter_cat == "all" or el.get("category") == filter_cat
-                ]
-
-                if not filtered_items:
-                    st.caption("선택한 유형에 해당하는 항목이 없습니다.")
-                else:
-                    card_cols = st.columns(2)
-                    for idx, el in enumerate(filtered_items):
-                        with card_cols[idx % 2]:
-                            with st.container(border=True):
-                                crop_img = crop_element_thumbnail(
-                                    source_image_path=el.get("image_path", ""),
-                                    box_2d=el.get("box_2d"),
-                                )
-                                if crop_img is not None:
-                                    st.image(crop_img, use_container_width=True)
-
-                                cat_kr = CATEGORY_LABELS.get(el.get("category", "detail"), "디테일")
-                                checked = st.checkbox(
-                                    f"[{cat_kr}] {el.get('name', '항목')}",
-                                    value=bool(el.get("enabled", True)),
-                                    key=f"chk_{el.get('id', idx)}",
-                                )
-                                el["enabled"] = checked
-                                edited_content = st.text_input(
-                                    "내용/위치 보완",
-                                    value=el.get("content", ""),
-                                    key=f"txt_{el.get('id', idx)}",
-                                )
-                                el["content"] = edited_content
+                st.markdown("**추출된 개별 아트웍·디테일 검수**")
+                card_cols = st.columns(2)
+                for idx, el in enumerate(st.session_state.extracted_elements):
+                    with card_cols[idx % 2]:
+                        with st.container(border=True):
+                            crop_img = crop_element_thumbnail(
+                                source_image_path=el.get("image_path", ""),
+                                box_2d=el.get("box_2d"),
+                            )
+                            if crop_img is not None:
+                                st.image(crop_img, use_container_width=True)
+                            cat_kr = CATEGORY_LABELS.get(el.get("category", "detail"), "디테일")
+                            el["enabled"] = st.checkbox(
+                                f"[{cat_kr}] {el.get('name', '항목')}",
+                                value=bool(el.get("enabled", True)),
+                                key=f"chk_{el.get('id', idx)}",
+                            )
+                            el["content"] = st.text_input(
+                                "상세 내용",
+                                value=el.get("content", ""),
+                                key=f"txt_{el.get('id', idx)}",
+                            )
     else:
         has_real_photo = True
 
     product_notes = st.text_area(
-        "제품 디테일 메모",
+        "제품 디테일 보존 메모",
         key="product_notes_input",
-        height=80,
-        placeholder="예: 가슴 중앙 엄브로 로고와 소매 배색 디테일 유지",
+        height=95,
+        placeholder="예: 가슴 중앙 엄브로 다이아몬드 로고와 소매 배색, 원단 퀼팅 질감 선명하게 유지",
     )
 
-    pose_header = (
-        "4. 구도·각도 레퍼런스"
-        if is_illus
-        else "4. 포즈·앵글 레퍼런스"
-    )
-    st.subheader(pose_header)
-    selected_poses_folder = (
-        st.multiselect(
-            "폴더 내 포즈/구도 레퍼런스 선택",
-            options=pose_files,
-            format_func=lambda p: format_rel(p, poses_dir),
-        )
-        if pose_files
-        else []
-    )
-    uploaded_poses = st.file_uploader(
-        "포즈/구도 이미지 업로드 (커서 올리고 Ctrl+V 가능)",
+# =========================================================
+# 우측 영역: 통합 캠페인 무드보드 + 1-Click 칩/토글 역할 분리
+# =========================================================
+with right_col:
+    st.subheader("2. 통합 캠페인 무드보드 (컨셉 · 톤 · 모델 · 포즈 · 배경)")
+    uploaded_moodboard = st.file_uploader(
+        "모든 레퍼런스 이미지를 구분 없이 한꺼번에 업로드 (커서 올리고 Ctrl+V 연속 붙여넣기)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
-        key="upload_poses",
+        key="upload_moodboard_all",
     )
-    selected_poses = combine_sources(selected_poses_folder, uploaded_poses, "poses")
-    if selected_poses:
-        st.image([str(p) for p in selected_poses], width=110)
-    pose_notes = st.text_area(
-        "포즈·앵글 메모",
-        height=80,
-        placeholder=(
-            "예: 레퍼런스와 동일한 3/4 측면 배치와 각도 유지"
-            if is_illus
-            else "예: 첨부한 레퍼런스와 비슷한 무드의 다양한 단체 포징 및 하이·로우 앵글 활용"
-        ),
+    moodboard_paths = save_uploaded_files(uploaded_moodboard, "moodboard")
+
+    # 새로 추가된 이미지가 있으면 AI가 초기 역할 칩을 자동 추천
+    unclassified_paths = [
+        str(p) for p in moodboard_paths
+        if str(p) not in st.session_state.moodboard_registry
+    ]
+    if unclassified_paths:
+        api_key_check = resolve_api_key()
+        if api_key_check:
+            with st.spinner("업로드된 레퍼런스의 역할(모델/컨셉/배경/톤/포즈)을 자동 분류 중입니다..."):
+                try:
+                    auto_results = auto_classify_moodboard_images(
+                        image_paths=unclassified_paths,
+                        api_key=api_key_check,
+                        vision_model_id=vision_model_id,
+                    )
+                    for item in auto_results:
+                        st.session_state.moodboard_registry[item["image_path"]] = {
+                            "roles": item["roles"],
+                            "note": item["quick_note"],
+                        }
+                except Exception:
+                    for p_str in unclassified_paths:
+                        st.session_state.moodboard_registry[p_str] = {
+                            "roles": {k: (k in ["concept", "tone"]) for k in ROLE_KEYS},
+                            "note": "",
+                        }
+        else:
+            for p_str in unclassified_paths:
+                st.session_state.moodboard_registry[p_str] = {
+                    "roles": {k: (k in ["concept", "tone"]) for k in ROLE_KEYS},
+                    "note": "",
+                }
+
+    # 프리셋 빠른 선택 (컨셉 & 이미지 톤)
+    pre_col1, pre_col2 = st.columns(2)
+    with pre_col1:
+        selected_concept_presets = st.multiselect(
+            "컨셉 프리셋 (중복 선택 가능)",
+            options=CONCEPT_PRESETS,
+            placeholder="스트릿, SF, 미니멀, 프레피, 아이돌 등...",
+        )
+    with pre_col2:
+        selected_tone_presets = st.multiselect(
+            "이미지 톤 프리셋 (중복 선택 가능)",
+            options=TONE_PRESETS,
+            placeholder="필름톤, 빈티지, 네거티브, 지면인쇄 등...",
+        )
+
+    # 업로드된 각 무드보드 이미지별 1-Click 칩/토글 카드 렌더링
+    active_moodboard_items: list[dict] = []
+    if moodboard_paths:
+        st.caption("각 이미지에서 가져올 속성만 켜주세요 (체크하지 않은 요소는 AI가 완전히 무시하여 간섭을 차단합니다):")
+        mb_cols = st.columns(2)
+        for idx, m_path in enumerate(moodboard_paths):
+            p_str = str(m_path)
+            reg_entry = st.session_state.moodboard_registry.setdefault(
+                p_str,
+                {"roles": {k: False for k in ROLE_KEYS}, "note": ""},
+            )
+            with mb_cols[idx % 2]:
+                with st.container(border=True):
+                    img_c, chip_c = st.columns([1, 1.35])
+                    with img_c:
+                        st.image(p_str, use_container_width=True)
+                        if reg_entry.get("note"):
+                            st.caption(reg_entry["note"])
+                    with chip_c:
+                        st.markdown(f"**Ref #{idx + 1}**")
+                        # 5가지 역할 칩/토글
+                        for rk in ROLE_KEYS:
+                            reg_entry["roles"][rk] = st.toggle(
+                                ROLE_LABELS_KR[rk],
+                                value=bool(reg_entry["roles"].get(rk, False)),
+                                key=f"chip_{st.session_state.session_id}_{idx}_{rk}",
+                            )
+            active_moodboard_items.append(
+                {
+                    "path": p_str,
+                    "roles": reg_entry["roles"],
+                    "note": reg_entry.get("note", ""),
+                }
+            )
+
+    creative_notes = st.text_area(
+        "통합 디렉팅 메모 (컨셉 · 톤 · 모델 · 포즈/앵글 자유 기술)",
+        height=95,
+        placeholder="예: 90년대 빈티지 매거진 인쇄 톤에 차가운 콘크리트 배경, 모델은 카메라를 내려다보는 광각 로우 앵글로 역동적인 포즈",
     )
 
 st.divider()
 
 prompt_lang = "en"
 if is_admin:
-    with st.expander("최종 프롬프트 미리보기 및 수동 편집 (영문 / 국문 모두 가능)", expanded=False):
+    with st.expander("관리자 · 최종 프롬프트 미리보기 및 수동 편집 (영문 / 국문)", expanded=False):
         p_top_col1, p_top_col2, p_top_col3 = st.columns([2, 3, 1.5])
         with p_top_col1:
             prompt_lang_label = st.radio(
@@ -616,20 +584,16 @@ if is_admin:
             )
             prompt_lang = "ko" if prompt_lang_label.startswith("국문") else "en"
 
-        auto_preview_prompt = build_campaign_prompt(
-            model_names=[p.stem for p in selected_models],
-            model_notes=model_notes,
-            model_img_count=len(selected_models),
+        preview_prompt = build_disentangled_campaign_prompt(
             product_names=[p.stem for p in selected_products],
             product_notes=product_notes,
             product_img_count=len(selected_products),
             has_real_photo=has_real_photo,
-            bg_names=[p.stem for p in selected_bgs],
-            bg_notes=bg_notes,
-            bg_img_count=len(selected_bgs),
-            pose_names=[p.stem for p in selected_poses],
-            pose_notes=pose_notes,
-            pose_img_count=len(selected_poses),
+            concept_presets=selected_concept_presets,
+            tone_presets=selected_tone_presets,
+            creative_notes=creative_notes,
+            disentangled_data={},
+            assigned_pose_spec=None,
             aspect_ratio=aspect_ratio,
             variation_index=1,
             total_variations=num_images,
@@ -639,8 +603,8 @@ if is_admin:
         )
 
         if not st.session_state.prompt_manually_edited:
-            st.session_state.prompt_editor_text = auto_preview_prompt
-        st.session_state.last_auto_prompt = auto_preview_prompt
+            st.session_state.prompt_editor_text = preview_prompt
+        st.session_state.last_auto_prompt = preview_prompt
 
         def _on_prompt_editor_change() -> None:
             current = st.session_state.prompt_editor_text.strip()
@@ -651,17 +615,17 @@ if is_admin:
             if st.session_state.prompt_manually_edited:
                 st.warning("수동 편집 모드 활성 — 수정된 프롬프트가 우선 적용됩니다.")
             else:
-                st.caption("자동 동기화 활성 — 영문 또는 국문으로 자유롭게 수정할 수 있습니다.")
+                st.caption("생성 버튼 클릭 시 무드보드 속성 분리 분석 결과가 자동 결합됩니다.")
         with p_top_col3:
             if st.button("자동 프롬프트로 초기화", use_container_width=True):
                 st.session_state.prompt_manually_edited = False
-                st.session_state.prompt_editor_text = auto_preview_prompt
+                st.session_state.prompt_editor_text = preview_prompt
                 st.rerun()
 
         st.text_area(
-            "생성 모델에 전달될 최종 프롬프트",
+            "최종 프롬프트 편집창",
             key="prompt_editor_text",
-            height=260,
+            height=240,
             on_change=_on_prompt_editor_change,
         )
 else:
@@ -674,39 +638,55 @@ btn_label = (
 )
 
 if st.button(btn_label, type="primary"):
-    base_labeled_imgs: list[tuple[str, str]] = (
-        [("MODEL (Subject Identity Only - Replace Outfit)", str(p)) for p in selected_models]
-        + [("TARGET PRODUCT (Must Be Worn / Rendered)", str(p)) for p in selected_products]
-        + [("VISUAL STYLE / BACKGROUND & MOOD", str(p)) for p in selected_bgs]
-    )
-
-    if not (base_labeled_imgs or selected_poses):
-        st.warning("최소 1장 이상의 레퍼런스 이미지를 업로드해 주세요.")
+    if not selected_products and not active_moodboard_items:
+        st.warning("최소 1장 이상의 제품 또는 무드보드 레퍼런스를 업로드해 주세요.")
     else:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         uniq = uuid.uuid4().hex[:6]
-        base_prefix = "_".join([
-            selected_models[0].stem if selected_models else ("illus" if is_illus else "model"),
-            selected_products[0].stem if selected_products else "sku",
-        ])
+        base_prefix = selected_products[0].stem if selected_products else ("illus" if is_illus else "campaign")
         label_prefix = f"{ts}_{st.session_state.session_id}_{uniq}_{base_prefix}"
 
         api_key = resolve_api_key()
-        analyzed_poses: list[dict] = []
-        extended_suggestions: list[dict] = []
 
-        if selected_poses:
-            with st.spinner("레퍼런스 앵글과 구도를 분석하고 있습니다..."):
+        # 1단계: 저해상도 제품 이미지 업스케일링 전처리 저장
+        prepared_product_paths: list[str] = []
+        if selected_products:
+            upscaled_dir = session_upload_root / "products_enhanced"
+            upscaled_dir.mkdir(parents=True, exist_ok=True)
+            for p_obj in selected_products:
+                if auto_upscale_lowres:
+                    enhanced_img = enhance_low_res_product_image(str(p_obj), min_dimension=1400)
+                    enh_path = upscaled_dir / f"enh_{p_obj.name}"
+                    enhanced_img.save(enh_path, format="PNG")
+                    prepared_product_paths.append(str(enh_path))
+                else:
+                    prepared_product_paths.append(str(p_obj))
+
+        # 2단계: 통합 무드보드에서 체크된 칩(토글)별 순수 속성 분리 추출 (간섭 차단)
+        disentangled_data: dict = {}
+        if active_moodboard_items:
+            with st.spinner("무드보드에서 모델·컨셉·배경·톤·포즈 속성을 각각 분리 추출 중입니다..."):
                 try:
-                    pose_analysis = analyze_pose_references(
-                        pose_paths=[str(p) for p in selected_poses],
+                    disentangled_data = extract_disentangled_attributes(
+                        moodboard_items=active_moodboard_items,
                         api_key=api_key,
                         vision_model_id=vision_model_id,
                     )
-                    analyzed_poses = pose_analysis.get("poses", [])
-                    extended_suggestions = pose_analysis.get("extended_suggestions", [])
-                except Exception:
-                    pass
+                except Exception as e:
+                    st.warning(f"속성 분리 분석 중 경미한 오류 (기본 모드로 진행): {e}")
+
+        # 이미지 직접 전달 그룹 (오직 모델/제품/배경/포즈만 선별 전달; 톤/컨셉 전용 이미지는 텍스트로만 전달해 간섭 0%)
+        model_ref_paths = disentangled_data.get("model_paths", [])
+        bg_ref_paths = disentangled_data.get("background_paths", [])
+        pose_ref_paths = disentangled_data.get("pose_paths", [])
+        pose_specs = disentangled_data.get("pose_specs", [])
+        ext_pose_proposals = disentangled_data.get("extended_pose_proposals", [])
+
+        base_labeled_imgs: list[tuple[str, str]] = (
+            [("MODEL_ONLY (Extract Face, Hair, Skin & Body Build ONLY - Ignore Clothes & Background)", p) for p in model_ref_paths]
+            + [("TARGET PRODUCT (Must Be Worn / Rendered with 100% Detail Fidelity)", p) for p in prepared_product_paths]
+            + [("BACKGROUND_ONLY (Extract Spatial Architecture ONLY - Ignore People & Color Filter)", p) for p in bg_ref_paths]
+        )
 
         progress_bar = st.progress(0)
         status_box = st.empty()
@@ -714,40 +694,35 @@ if st.button(btn_label, type="primary"):
         last_used_prompt = ""
 
         for idx in range(1, num_images + 1):
-            active_pose_paths: list[Path] = []
+            active_pose_paths: list[str] = []
             assigned_spec: dict | None = None
 
-            if selected_poses:
-                if idx <= len(selected_poses):
+            if pose_ref_paths:
+                if idx <= len(pose_ref_paths):
                     p_idx = idx - 1
-                    active_pose_paths = [selected_poses[p_idx]]
-                    if p_idx < len(analyzed_poses):
-                        assigned_spec = analyzed_poses[p_idx]
+                    active_pose_paths = [pose_ref_paths[p_idx]]
+                    if p_idx < len(pose_specs):
+                        assigned_spec = pose_specs[p_idx]
                 else:
-                    ext_idx = idx - len(selected_poses) - 1
-                    if ext_idx < len(extended_suggestions):
-                        ext_item = extended_suggestions[ext_idx]
+                    ext_idx = idx - len(pose_ref_paths) - 1
+                    if ext_idx < len(ext_pose_proposals):
+                        ext_item = ext_pose_proposals[ext_idx]
                         assigned_spec = {
-                            "file_name": "AI Extended Angle Proposal",
+                            "file_name": "Extended Camera Angle Proposal",
                             "camera_angle": ext_item.get("camera_angle", "Complementary high/low editorial angle"),
-                            "framing_and_depth": "Dynamic multi-depth editorial framing distinct from previous cuts",
-                            "group_formation_and_poses": ext_item.get("group_formation_and_poses", "Fresh crew formation matching uploaded energy"),
-                            "creative_twist_for_target": "Combine the vibe of the uploaded references with this new camera angle",
+                            "framing_and_depth": "Dynamic multi-depth framing distinct from previous cuts",
+                            "body_formation": ext_item.get("body_formation", "Fresh dynamic choreography"),
                         }
                     else:
-                        p_idx = (idx - 1) % len(selected_poses)
-                        active_pose_paths = [selected_poses[p_idx]]
-                        if p_idx < len(analyzed_poses):
-                            base_spec = dict(analyzed_poses[p_idx])
-                            base_spec["creative_twist_for_target"] = (
-                                "Re-shoot this reference's energy from a noticeably higher or lower camera angle with new body interactions."
-                            )
-                            assigned_spec = base_spec
+                        p_idx = (idx - 1) % len(pose_ref_paths)
+                        active_pose_paths = [pose_ref_paths[p_idx]]
+                        if p_idx < len(pose_specs):
+                            assigned_spec = pose_specs[p_idx]
 
             status_box.info(f"{num_images}장 중 {idx}번째 이미지 생성 중...")
 
             step_labeled_imgs = base_labeled_imgs + [
-                ("ASSIGNED POSE & ANGLE REFERENCE (Apply This Specific Angle & Vibe)", str(p))
+                ("POSE_ANGLE_ONLY (Extract Camera Pitch, Lens Angle & Body Formation ONLY - Ignore Clothes)", p)
                 for p in active_pose_paths
             ]
             step_all_imgs = [p for _, p in step_labeled_imgs]
@@ -756,32 +731,27 @@ if st.button(btn_label, type="primary"):
                 prompt = st.session_state.prompt_editor_text.strip()
                 if assigned_spec:
                     prompt += (
-                        f"\n\n[컷 {idx}/{num_images} 배정된 레퍼런스 앵글: "
-                        f"카메라 앵글={assigned_spec.get('camera_angle', '')}, "
-                        f"구도/포징={assigned_spec.get('group_formation_and_poses', '')}]"
+                        f"\n\n[Cut {idx}/{num_images} Assigned Camera Angle & Pose: "
+                        f"Angle={assigned_spec.get('camera_angle', '')}, "
+                        f"Formation={assigned_spec.get('body_formation', '')}]"
                     )
             else:
-                prompt = build_campaign_prompt(
-                    model_names=[p.stem for p in selected_models],
-                    model_notes=model_notes,
-                    model_img_count=len(selected_models),
+                prompt = build_disentangled_campaign_prompt(
                     product_names=[p.stem for p in selected_products],
                     product_notes=product_notes,
-                    product_img_count=len(selected_products),
+                    product_img_count=len(prepared_product_paths),
                     has_real_photo=has_real_photo,
-                    bg_names=[p.stem for p in selected_bgs],
-                    bg_notes=bg_notes,
-                    bg_img_count=len(selected_bgs),
-                    pose_names=[p.stem for p in active_pose_paths],
-                    pose_notes=pose_notes,
-                    pose_img_count=len(active_pose_paths),
+                    concept_presets=selected_concept_presets,
+                    tone_presets=selected_tone_presets,
+                    creative_notes=creative_notes,
+                    disentangled_data=disentangled_data,
+                    assigned_pose_spec=assigned_spec,
                     aspect_ratio=aspect_ratio,
                     variation_index=idx,
                     total_variations=num_images,
                     extracted_elements=st.session_state.extracted_elements if is_admin else [],
                     work_mode=work_mode,
                     prompt_lang=prompt_lang,
-                    assigned_pose_spec=assigned_spec,
                 )
             last_used_prompt = prompt
 
@@ -841,14 +811,12 @@ if st.button(btn_label, type="primary"):
                 "model_id": model_id,
                 "aspect_ratio": aspect_ratio,
                 "prompt": last_used_prompt,
-                "model_notes": model_notes,
                 "product_notes": product_notes,
-                "bg_notes": bg_notes,
-                "pose_notes": pose_notes,
-                "ref_models": _snapshot_refs(selected_models, "models"),
+                "creative_notes": creative_notes,
+                "concept_presets": selected_concept_presets,
+                "tone_presets": selected_tone_presets,
                 "ref_products": _snapshot_refs(selected_products, "products"),
-                "ref_bgs": _snapshot_refs(selected_bgs, "backgrounds"),
-                "ref_poses": _snapshot_refs(selected_poses, "poses"),
+                "ref_moodboard": _snapshot_refs(moodboard_paths, "moodboard"),
                 "outputs": generated_batch,
             }
             save_archive_record(record_entry)
@@ -904,12 +872,7 @@ if is_admin:
 
                 with r_col2:
                     st.markdown("**당시 사용한 레퍼런스 원본**")
-                    all_saved_refs = (
-                        rec.get("ref_models", [])
-                        + rec.get("ref_products", [])
-                        + rec.get("ref_bgs", [])
-                        + rec.get("ref_poses", [])
-                    )
+                    all_saved_refs = rec.get("ref_products", []) + rec.get("ref_moodboard", [])
                     existing_refs = [p for p in all_saved_refs if Path(p).exists()]
                     if existing_refs:
                         st.image(existing_refs, width=85)
