@@ -7,21 +7,21 @@ from google import genai
 from google.genai import types
 
 BATCH_VARIATION_DIRECTIVES_EN = [
-    "Cut 1 (Hero Editorial Frame): Balanced three-quarter body framing, confident natural stance, clear visibility of the worn product and branding details.",
-    "Cut 2 (Dynamic Angle & Micro-Movement): Slightly angled camera perspective with subtle weight shift or natural walking motion, showcasing garment drape and silhouette.",
-    "Cut 3 (Close-Up / Detail-Focused Composition): Tighter editorial framing emphasizing fabric texture, stitching, logos, and how the product fits on the body.",
-    "Cut 4 (Low-Angle Campaign Perspective): Subtle low-angle camera viewpoint creating strong editorial presence while keeping full product details sharp and accurate.",
-    "Cut 5 (Candid Off-Center Editorial): Relaxed, candid posture with natural head turn and environmental depth from the background reference.",
-    "Cut 6 (Alternative Editorial Framing): Distinct camera distance and subtle posture shift from previous cuts while strictly locking model identity and worn product design.",
+    "Cut 1 [HIGH-ANGLE / TOP-DOWN BIRD'S-EYE VIEW]: Camera positioned high above looking downward at a steep 45-to-75-degree angle. Models arranged in a dynamic circular or staggered floor-and-standing cluster looking up toward the lens.",
+    "Cut 2 [DRAMATIC LOW-ANGLE WORM'S-EYE VIEW]: Camera placed very low near the floor tilting sharply upward (24mm wide-angle lens feel). Models standing tall, leaning forward toward the camera with powerful streetwear attitude.",
+    "Cut 3 [DYNAMIC MOTION & WALKING FORMATION]: Off-center diagonal perspective capturing the group mid-stride, walking, turning, or interacting candidly rather than posing stiffly.",
+    "Cut 4 [TIGHT EDITORIAL CROWD / OVERLAPPING MEDIUM SHOT]: Intimate, tightly framed group shot from waist/knees up with layered depth (some models in foreground blurred slightly, others sharp in mid-ground, varied head tilts and shoulder leans).",
+    "Cut 5 [ASYMMETRIC ARCHITECTURAL / STAGGERED LEVELS]: Multi-level group composition using different heights (crouching, sitting on blocks/floor, leaning, standing) with a tilted Dutch/diagonal camera angle.",
+    "Cut 6 [WIDE-ANGLE PERSPECTIVE & CREATIVE POSE]: Creative editorial group choreography where one or two members are close to the foreground lens while the rest of the crew spreads dynamically into the background.",
 ]
 
 BATCH_VARIATION_DIRECTIVES_KO = [
-    "컷 1 (메인 히어로 화보): 착용한 제품의 전체 실루엣과 로고·디테일이 가장 선명하게 드러나는 균형 잡힌 3/4 전신 구도.",
-    "컷 2 (역동적 앵글 및 미세 움직임): 자연스럽게 걷거나 무게 중심을 이동한 자세와 약간 비튼 카메라 각도로 원단의 주름과 입체감을 강조.",
-    "컷 3 (디테일 강조 미디엄/클로즈업 구도): 원단 조직감, 스티치, 로고, 착용 핏이 돋보이도록 피사체에 한 걸음 더 다가간 에디토리얼 프레이밍.",
-    "컷 4 (로우 앵글 캠페인 시점): 살짝 아래에서 위로 바라보는 카메라 앵글로 역동적인 캠페인 무드를 연출하되 제품 디테일을 정확히 유지.",
-    "컷 5 (자연스러운 시선 처리와 공간감): 카메라를 살짝 비껴본 자연스러운 시선과 배경 공간의 깊이감이 어우러진 캔디드 화보 컷.",
-    "컷 6 (변주된 프레이밍 및 포즈): 앞선 컷들과 겹치지 않는 카메라 거리와 자연스러운 자세 변화를 주되 모델 얼굴과 착용 제품 디자인은 동일하게 고정.",
+    "컷 1 [하이 앵글 / 탑뷰 부감 샷]: 카메라를 높은 위치에 두고 45~75도 아래로 내려다보는 부감 앵글. 모델들이 바닥에 앉거나 서서 위쪽 카메라를 올려다보는 입체적인 방사형/비대칭 대형.",
+    "컷 2 [극적인 로우 앵글 / 광각 앙각 샷]: 카메라를 바닥 근처 아주 낮은 위치에 두고 위로 치켜올려 찍은 24mm 광각 화보 느낌. 모델들이 카메라 렌즈 쪽으로 몸을 숙이거나 당당하게 내려다보는 역동적 구도.",
+    "컷 3 [역동적인 움직임 / 워킹 & 캔디드 포징]: 정적인 차렷 자세를 벗어나 그룹 전체가 걸어가거나 뒤돌아보고 서로 자연스럽게 교감하는 순간을 포착한 대각선 구도.",
+    "컷 4 [밀도감 있는 미디엄 클로즈업 크루 샷]: 무릎·허리 위를 타이트하게 잡은 구도로, 전경과 중경에 모델들을 겹쳐 배치해 깊이감과 생동감을 살린 컷.",
+    "컷 5 [다층 높이 & 대각선 구도]: 서기, 쪼그려 앉기, 바닥에 기대기 등 시선 높이를 완전히 다르게 배치하고 카메라를 살짝 기울인 감각적인 에디토리얼 앵글.",
+    "컷 6 [원근감 강조 와이드 크루 포징]: 1~2명의 모델이 렌즈 바로 앞 전경에 클로즈업으로 배치되고 나머지 크루들이 뒤쪽 공간에 자유롭게 흩어져 포즈를 취하는 입체적 구도.",
 ]
 
 
@@ -327,12 +327,14 @@ def build_campaign_prompt(
             if has_real_photo
             else "2D CAD 레퍼런스의 절개선과 아트웍 위치를 정확히 따르면서, 실제 스포츠웨어·스트릿웨어 원단의 입체적인 주름과 질감을 사실적으로 구현하세요."
         )
+
         pose_sec_ko = (
-            f"4. 포즈 및 구도 레퍼런스 [Role: POSE & FRAMING] ({pose_img_count}장 - {', '.join(pose_names) if pose_names else '선택됨'}):\n"
-            f"   - 포즈 레퍼런스에서 인물의 자세와 카메라 구도만 참고하되, 포즈 레퍼런스 속 인물이 입고 있던 기존 옷/신발은 절대 따라 그리지 말고 반드시 '대상 제품'으로 교체 착용시키세요.\n"
-            f"   - 추가 포즈 메모: {pose_notes or '캠페인 무드에 어울리는 자연스러운 에디토리얼 포즈'}"
+            f"4. 포즈 및 무드 영감 레퍼런스 [Role: POSE & VIBE INSPIRATION] ({pose_img_count}장 - {', '.join(pose_names) if pose_names else '선택됨'}):\n"
+            f"   - [중요] 첨부된 포즈 레퍼런스의 구도나 정면 카메라 앵글을 그대로 복제하지 마세요. 레퍼런스의 '자유롭고 쿨한 크루 무드와 에너지'만 참고하고, 카메라 앵글(탑뷰, 하이 앵글, 로우 앵글 등)과 모델들의 대형·포즈는 이번 컷의 연출 디렉션에 맞춰 새롭게 창작하세요.\n"
+            f"   - 레퍼런스 인물이 입었던 기존 옷은 완전히 무시하고 반드시 '대상 제품'으로 교체 착용시키세요.\n"
+            f"   - 추가 포즈 메모: {pose_notes or '다양한 카메라 앵글과 창의적인 단체 포징 제안 적용'}"
             if pose_img_count > 0 or pose_notes.strip()
-            else f"4. 포즈 및 프레이밍: {pose_notes or '대상 제품이 가장 잘 보이도록 자연스럽고 자신감 있는 에디토리얼 자세로 촬영'}"
+            else f"4. 포즈 및 프레이밍: {pose_notes or '다양한 카메라 앵글(탑뷰, 로우앵글 등)과 역동적인 포징으로 촬영'}"
         )
         return f"""
 [최우선 절대 규칙 - 가상 피팅 착용 강제 & 원본 이미지 복사 금지]
@@ -416,13 +418,13 @@ Batch & fidelity rules:
     )
 
     pose_section = (
-        f"4. Pose & Framing references [Role: POSE & FRAMING] ({pose_img_count} image(s) - {', '.join(pose_names) if pose_names else 'Selected'}):\n"
-        f"   - Extract ONLY the body stance, posture, and camera framing from this reference. Completely strip away any clothing or shoes worn in the pose reference and replace them with the TARGET PRODUCT.\n"
-        f"   - Additional pose notes: {pose_notes or 'Natural editorial stance showcasing the worn product clearly.'}"
+        f"4. Pose & Vibe Inspiration references [Role: POSE & VIBE INSPIRATION] ({pose_img_count} image(s) - {', '.join(pose_names) if pose_names else 'Selected'}):\n"
+        f"   - [IMPORTANT CREATIVE RULE] Do NOT copy-paste the exact camera angle or static layout of the pose reference. Extract ONLY its cool, authentic crew energy and mood, and INVENT fresh group formations, dynamic body interactions, and varied camera angles (top-down high angle, dramatic low angle, wide perspective) according to the Cut Direction below.\n"
+        f"   - Strip away any clothing worn in the pose reference and dress all models strictly in the TARGET PRODUCT.\n"
+        f"   - Additional pose notes: {pose_notes or 'Propose fresh, dynamic group poses and varied camera angles beyond the reference.'}"
         if pose_img_count > 0 or pose_notes.strip()
-        else f"4. Pose & framing: {pose_notes or 'Natural, confident editorial posture showcasing the worn product clearly.'}"
+        else f"4. Pose & framing: {pose_notes or 'Dynamic editorial group poses with varied high/low camera angles.'}"
     )
-
     return f"""
 [CRITICAL VIRTUAL TRY-ON & ANTI-COPY DIRECTIVE - READ FIRST]
 1. NEVER output or copy-paste any input reference image verbatim (do not return the raw product flat-lay/packshot alone, and do not return the unmodified model/pose photo).
