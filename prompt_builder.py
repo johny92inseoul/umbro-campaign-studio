@@ -251,7 +251,6 @@ Return STRICT JSON only:
     )
     parsed = _extract_json_payload(response.text or "")
 
-    # pose_specs와 실제 pose_imgs 매핑 보정
     raw_poses = parsed.get("pose_specs") or []
     normalized_poses: list[dict[str, Any]] = []
     for idx, p in enumerate(pose_imgs):
@@ -294,7 +293,6 @@ def analyze_product_artwork_items(
         if p and Path(p).exists():
             valid_paths.append(p)
             contents.append(f"[Image {idx}: {Path(p).name}]")
-            # 저해상도 보정 이미지를 Vision 분석에도 투입해 미세 로고/봉제선 인식률 향상
             contents.append(enhance_low_res_product_image(p, min_dimension=1400))
 
     instruction = f"""
