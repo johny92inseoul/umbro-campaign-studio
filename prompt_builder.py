@@ -2,15 +2,17 @@ import json
 import re
 from pathlib import Path
 from typing import Any
-from PIL import Image
+from PIL import Image, ImageFilter
 from google import genai
 from google.genai import types
+
+ROLE_KEYS = ["model", "concept", "background", "tone", "pose"]
 
 
 def _extract_json_payload(raw_text: str) -> dict[str, Any]:
     text = (raw_text or "").strip()
     if not text:
-        return {"summary": "", "elements": []}
+        return {}
 
     fenced = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
     if fenced:
@@ -21,7 +23,7 @@ def _extract_json_payload(raw_text: str) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
         if isinstance(parsed, list):
-            return {"summary": "", "elements": parsed}
+            return {"items": parsed}
     except json.JSONDecodeError:
         pass
 
@@ -35,7 +37,24 @@ def _extract_json_payload(raw_text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
 
-    return {"summary": text, "elements": []}
+    return {"summary": text}
+
+
+def enhance_low_res_product_image(image_path: str, min_dimension: int = 1200) -> Image.Image:
+    """저해상도 제품 이미지를 Lanczos 업스케일링 및 UnsharpMask로 선명화 보정"""
+    with Image.open(image_path) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        max_side = max(w, h)
+        if max_side < min_dimension and max_side > 0:
+            scale = min(3.0, min_dimension / float(max_side))
+            new_w = int(round(w * scale))
+            new_h = int(round(h * scale))
+            rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.2, percent=135, threshold=2))
+        else:
+            rgb = rgb.copy()
+        return rgb
 
 
 def crop_element_thumbnail(
@@ -88,45 +107,42 @@ def crop_element_thumbnail(
         return rgb.crop((left, top, right, bottom))
 
 
-def analyze_pose_references(
-    pose_paths: list[str],
+def auto_classify_moodboard_images(
+    image_paths: list[str],
     api_key: str,
     vision_model_id: str = "gemini-3.5-flash-lite",
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     """
-    첨부된 각 포즈 레퍼런스 이미지의 고유한 카메라 앵글, 프레이밍, 인물 배치/대형,
-    포즈 무드를 개별 분석하고, 레퍼런스 외에 확장 제안할 수 있는 대조 앵글까지 도출합니다.
+    통합 무드보드에 업로드된 각 이미지를 분석하여
+    가장 적합한 역할 태그(model, concept, background, tone, pose)를 자동 추천합니다.
     """
-    valid_paths = [p for p in pose_paths if p and Path(p).exists()]
+    valid_paths = [p for p in image_paths if p and Path(p).exists()]
     if not valid_paths:
-        return {"poses": [], "extended_suggestions": []}
+        return []
 
     client = genai.Client(api_key=api_key)
     contents: list[Any] = []
     for idx, p in enumerate(valid_paths):
-        contents.append(f"[Pose Reference {idx}: {Path(p).name}]")
+        contents.append(f"[Moodboard Image {idx}: {Path(p).name}]")
         with Image.open(p) as im:
             contents.append(im.copy())
 
     instruction = """
-You are an editorial fashion photographer and creative director analyzing pose & composition reference images.
-Inspect EACH provided [Pose Reference k] individually and identify what makes its camera angle, framing, and group/subject posing distinct from the others.
+You are a senior creative director categorizing reference images into 5 distinct production attributes:
+- "model": clear human subject(s) whose face, body build, hairstyle, or skin tone should be used as casting reference.
+- "concept": strong aesthetic direction (streetwear, sci-fi/SF, minimal, maximal, preppy, K-pop idol mood, gorpcore, retro).
+- "background": distinct architectural/outdoor/studio spatial environment or set design.
+- "tone": distinctive color grading, film grain, vintage fade, negative/positive reversal, print halftones, high-contrast B&W, or vivid lighting palette.
+- "pose": dynamic body posture, group formation, or distinctive camera angle (top-down, low-angle, wide perspective).
 
+Analyze EACH [Moodboard Image k] and select 1 to 3 primary roles that this image best contributes.
 Return STRICT JSON only:
 {
-  "poses": [
+  "classifications": [
     {
       "image_index": 0,
-      "camera_angle": "Exact camera angle & lens perspective (e.g., High-angle top-down 60-degree view / Low-angle wide upward shot / Eye-level medium group shot / Diagonal off-center full-body)",
-      "framing_and_depth": "Shot scale & depth layering (e.g., Full-body staggered depth / Tight waist-up overlapping crew / Wide environmental framing)",
-      "group_formation_and_poses": "Detailed description of how subjects are positioned, height levels (standing, crouching, sitting), body interactions, and energy",
-      "creative_twist_for_target": "How to adapt this specific angle and formation for our target campaign while keeping it fresh and dynamic (not a stiff copy)"
-    }
-  ],
-  "extended_suggestions": [
-    {
-      "camera_angle": "A complementary high-impact camera angle (e.g., Steep Top-Down Bird's-Eye View or Dramatic Floor-Level Low Angle) that expands upon the uploaded references' vibe",
-      "group_formation_and_poses": "A fresh, dynamic group formation matching the exact energy and mood of the uploaded references"
+      "suggested_roles": ["model", "tone"],
+      "quick_note": "Short 1-line Korean summary of what this image is good for"
     }
   ]
 }
@@ -137,43 +153,131 @@ Return STRICT JSON only:
     response = client.models.generate_content(
         model=vision_model_id,
         contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-        ),
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
-
     parsed = _extract_json_payload(response.text or "")
-    raw_poses = parsed.get("poses") or []
-    analyzed_list: list[dict[str, Any]] = []
+    raw_list = parsed.get("classifications") or []
 
+    results: list[dict[str, Any]] = []
     for idx, p in enumerate(valid_paths):
         matched = next(
-            (item for item in raw_poses if isinstance(item, dict) and int(item.get("image_index", -1)) == idx),
+            (item for item in raw_list if isinstance(item, dict) and int(item.get("image_index", -1)) == idx),
+            None,
+        )
+        if matched is None and idx < len(raw_list) and isinstance(raw_list[idx], dict):
+            matched = raw_list[idx]
+        matched = matched or {}
+
+        roles = [r for r in (matched.get("suggested_roles") or []) if r in ROLE_KEYS]
+        if not roles:
+            roles = ["concept", "tone"]
+
+        results.append(
+            {
+                "image_path": p,
+                "roles": {k: (k in roles) for k in ROLE_KEYS},
+                "quick_note": str(matched.get("quick_note", "")).strip(),
+            }
+        )
+    return results
+
+
+def extract_disentangled_attributes(
+    moodboard_items: list[dict[str, Any]],
+    api_key: str,
+    vision_model_id: str = "gemini-3.5-flash-lite",
+) -> dict[str, Any]:
+    """
+    각 이미지에서 사용자가 체크한 역할(모델/컨셉/배경/톤/포즈)의 순수 속성만 분리 추출(Disentanglement)하고,
+    체크되지 않은 속성은 철저히 폐기하여 레퍼런스 간섭을 원천 차단합니다.
+    """
+    model_imgs = [m["path"] for m in moodboard_items if m["roles"].get("model") and Path(m["path"]).exists()]
+    concept_imgs = [m["path"] for m in moodboard_items if m["roles"].get("concept") and Path(m["path"]).exists()]
+    bg_imgs = [m["path"] for m in moodboard_items if m["roles"].get("background") and Path(m["path"]).exists()]
+    tone_imgs = [m["path"] for m in moodboard_items if m["roles"].get("tone") and Path(m["path"]).exists()]
+    pose_imgs = [m["path"] for m in moodboard_items if m["roles"].get("pose") and Path(m["path"]).exists()]
+
+    if not any([model_imgs, concept_imgs, bg_imgs, tone_imgs, pose_imgs]):
+        return {}
+
+    client = genai.Client(api_key=api_key)
+    contents: list[Any] = []
+
+    def _attach_group(tag: str, paths: list[str]) -> None:
+        for i, p in enumerate(paths):
+            contents.append(f"[{tag} #{i} | File: {Path(p).name}]")
+            with Image.open(p) as im:
+                contents.append(im.copy())
+
+    _attach_group("MODEL_ONLY", model_imgs)
+    _attach_group("CONCEPT_ONLY", concept_imgs)
+    _attach_group("BACKGROUND_ONLY", bg_imgs)
+    _attach_group("TONE_ONLY", tone_imgs)
+    _attach_group("POSE_ANGLE_ONLY", pose_imgs)
+
+    instruction = """
+You are an expert fashion campaign director performing STRICT FEATURE DISENTANGLEMENT.
+Extract ONLY the designated attribute from each tagged image group, and COMPLETELY DISCARD all other attributes in that image (e.g., ignore outfits/backgrounds/poses in MODEL_ONLY; ignore people/objects in TONE_ONLY; ignore lighting color in BACKGROUND_ONLY).
+
+Return STRICT JSON only:
+{
+  "model_biometrics": "Pure physical traits from MODEL_ONLY: facial structure, eye color, skin tone, hair color/texture/style, body build and proportions. Zero mention of clothes, background, or pose. (Empty string if none)",
+  "concept_direction": "Pure aesthetic & cultural style from CONCEPT_ONLY: e.g., Streetwear, SF/Futuristic, Minimalist, Maximalist, Preppy, K-Pop Idol editorial, styling mood, prop attitude. (Empty string if none)",
+  "background_architecture": "Pure spatial environment from BACKGROUND_ONLY: architectural structures, floor/wall textures, spatial depth, environmental elements. Zero mention of people or color filter. (Empty string if none)",
+  "tone_and_color_grading": "Pure color & film texture from TONE_ONLY: color temperature, shadow/highlight tint, contrast curve, film grain, vintage fade, negative/positive reversal, print halftone texture, B&W monochrome grade. Zero mention of subjects or locations. (Empty string if none)",
+  "pose_specs": [
+    {
+      "pose_index": 0,
+      "camera_angle": "Exact camera pitch, roll, and lens focal length feel (e.g., 60-degree top-down high angle / 24mm floor-level low angle / eye-level medium)",
+      "framing_and_depth": "Shot scale, subject-to-lens distance, foreground/background layering",
+      "body_formation": "Exact posture, limb positions, head tilt, eye gaze, and group choreography (ignoring original clothes)"
+    }
+  ],
+  "extended_pose_proposals": [
+    {
+      "camera_angle": "A complementary high-impact camera angle (e.g., Steep Top-Down Bird's-Eye or Dramatic Low Angle) extending the vibe of POSE_ANGLE_ONLY",
+      "body_formation": "Fresh dynamic group/subject choreography matching the exact energy"
+    }
+  ]
+}
+""".strip()
+
+    contents.append(instruction)
+
+    response = client.models.generate_content(
+        model=vision_model_id,
+        contents=contents,
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    parsed = _extract_json_payload(response.text or "")
+
+    # pose_specs와 실제 pose_imgs 매핑 보정
+    raw_poses = parsed.get("pose_specs") or []
+    normalized_poses: list[dict[str, Any]] = []
+    for idx, p in enumerate(pose_imgs):
+        matched = next(
+            (item for item in raw_poses if isinstance(item, dict) and int(item.get("pose_index", -1)) == idx),
             None,
         )
         if matched is None and idx < len(raw_poses) and isinstance(raw_poses[idx], dict):
             matched = raw_poses[idx]
         matched = matched or {}
-
-        analyzed_list.append(
+        normalized_poses.append(
             {
-                "image_index": idx,
+                "pose_index": idx,
                 "image_path": p,
                 "file_name": Path(p).name,
-                "camera_angle": str(matched.get("camera_angle", "Distinct editorial camera angle from reference")).strip(),
+                "camera_angle": str(matched.get("camera_angle", "Distinct editorial angle from reference")).strip(),
                 "framing_and_depth": str(matched.get("framing_and_depth", "Layered editorial framing")).strip(),
-                "group_formation_and_poses": str(matched.get("group_formation_and_poses", "Dynamic natural poses matching reference")).strip(),
-                "creative_twist_for_target": str(matched.get("creative_twist_for_target", "Adapt this angle dynamically with fresh posture variations")).strip(),
+                "body_formation": str(matched.get("body_formation", "Dynamic posture matching reference")).strip(),
             }
         )
 
-    raw_ext = parsed.get("extended_suggestions") or []
-    ext_list = [item for item in raw_ext if isinstance(item, dict)]
-
-    return {
-        "poses": analyzed_list,
-        "extended_suggestions": ext_list,
-    }
+    parsed["pose_specs"] = normalized_poses
+    parsed["pose_paths"] = pose_imgs
+    parsed["model_paths"] = model_imgs
+    parsed["background_paths"] = bg_imgs
+    return parsed
 
 
 def analyze_product_artwork_items(
@@ -190,29 +294,24 @@ def analyze_product_artwork_items(
         if p and Path(p).exists():
             valid_paths.append(p)
             contents.append(f"[Image {idx}: {Path(p).name}]")
-            with Image.open(p) as im:
-                contents.append(im.copy())
+            # 저해상도 보정 이미지를 Vision 분석에도 투입해 미세 로고/봉제선 인식률 향상
+            contents.append(enhance_low_res_product_image(p, min_dimension=1400))
 
     instruction = f"""
 You are a technical apparel and footwear art director analyzing product/CAD images for "{product_name}".
-Carefully inspect every provided image and extract EACH individual graphic or product detail element separately so nothing is merged or missed.
+Even if the source image was low-resolution, carefully reconstruct and extract EACH individual graphic, logo, stitching line, material texture, and structural detail separately.
 
 Identify individual items across these categories:
-- logo (brand wordmarks, diamond/icon marks, embossed/debossed sole or insole logos)
+- logo (brand wordmarks, UMBRO diamond marks, embossed/debossed sole or insole logos)
 - emblem (crests, badges, team/club emblems)
 - pattern (all-over graphics, quilted stitching patterns, jacquard/geometric/diamond/camo/stripe patterns, subtle tone-on-tone textures)
 - number (jersey numbers, pant numbers, numerical badges)
 - text (slogans, quotes, labels, callouts, alphanumeric codes)
 - detail (collar/cuff trim, plush faux-fur lining, suede/nylon panels, laces/eyelets/straps, chunky lugged outsoles, woven labels, stitching details)
 
-Pay EXTRA attention to:
-1. Small logos, subtle tone-on-tone embossings, and material contrasts.
-2. Exact placement on the product.
-3. Accurate image_index (0-based index corresponding to [Image k]) and bounding box [ymin, xmin, ymax, xmax] on a 0 to 1000 scale tightly enclosing that specific element.
-
-Return STRICT JSON only (no markdown outside JSON, no commentary):
+Return STRICT JSON only:
 {{
-  "summary": "Brief 1-2 line overview of base colors, materials, fabric/tone-on-tone mood, and product structure.",
+  "summary": "Detailed 2-3 line technical specification of base colors, fabric textures, silhouette, and structural details.",
   "elements": [
     {{
       "category": "logo|emblem|pattern|number|text|detail",
@@ -232,9 +331,7 @@ Return STRICT JSON only (no markdown outside JSON, no commentary):
     response = client.models.generate_content(
         model=vision_model_id,
         contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-        ),
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
 
     parsed = _extract_json_payload(response.text or "")
@@ -290,7 +387,7 @@ def format_selected_elements_for_prompt(elements: list[dict[str, Any]]) -> str:
     active = [e for e in elements if e.get("enabled", True)]
     if not active:
         return ""
-    lines = ["Individually verified graphic & product detail items (preserve every single item accurately):"]
+    lines = ["Individually verified product graphics & structural details (reconstruct sharply even if source was low-res):"]
     for idx, item in enumerate(active, start=1):
         lines.append(
             f"  {idx}. [{item.get('category', 'detail').upper()}] {item.get('name', 'Item')} "
@@ -301,188 +398,161 @@ def format_selected_elements_for_prompt(elements: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def build_campaign_prompt(
-    model_names: list[str],
-    model_notes: str,
-    model_img_count: int,
+def build_disentangled_campaign_prompt(
     product_names: list[str],
     product_notes: str,
     product_img_count: int,
     has_real_photo: bool,
-    bg_names: list[str],
-    bg_notes: str,
-    bg_img_count: int,
-    pose_names: list[str],
-    pose_notes: str,
-    pose_img_count: int,
+    concept_presets: list[str],
+    tone_presets: list[str],
+    creative_notes: str,
+    disentangled_data: dict[str, Any],
+    assigned_pose_spec: dict[str, Any] | None,
     aspect_ratio: str = "4:5",
     variation_index: int = 1,
     total_variations: int = 1,
     extracted_elements: list[dict[str, Any]] | None = None,
     work_mode: str = "editorial",
     prompt_lang: str = "en",
-    assigned_pose_spec: dict[str, Any] | None = None,
 ) -> str:
     active_elements = [e for e in (extracted_elements or []) if e.get("enabled", True)]
 
-    if prompt_lang == "ko":
-        elements_lines = []
-        if active_elements:
-            elements_lines.append("개별 검증된 그래픽 및 제품 디테일 항목 (누락 없이 정확히 보존):")
-            for idx, item in enumerate(active_elements, start=1):
-                elements_lines.append(
-                    f"  {idx}. [{item.get('category', 'detail').upper()}] {item.get('name', '항목')} "
-                    f"— 내용/무늬: {item.get('content', '참고 이미지 기준')} | "
-                    f"위치: {item.get('location', '참고 이미지와 동일')} | "
-                    f"컬러/톤: {item.get('color_and_tone', '원본과 동일')}"
-                )
-        elements_block_ko = "\n".join(elements_lines)
-        combined_product_ko = "\n".join(
-            part for part in [elements_block_ko, product_notes.strip()] if part
-        )
+    model_bio = disentangled_data.get("model_biometrics", "").strip()
+    concept_ai = disentangled_data.get("concept_direction", "").strip()
+    bg_arch = disentangled_data.get("background_architecture", "").strip()
+    tone_grade = disentangled_data.get("tone_and_color_grading", "").strip()
 
-        # 이번 컷에 배정된 개별 레퍼런스 앵글·구도 분석 명세 구성
-        if assigned_pose_spec:
-            pose_detail_ko = (
-                f"   - [이 컷에 배정된 레퍼런스 앵글 분석 ({assigned_pose_spec.get('file_name', '선택 레퍼런스')})]\n"
-                f"     · 카메라 앵글/시점: {assigned_pose_spec.get('camera_angle', '')}\n"
-                f"     · 프레이밍 및 깊이감: {assigned_pose_spec.get('framing_and_depth', '')}\n"
-                f"     · 대형 및 포즈 특징: {assigned_pose_spec.get('group_formation_and_poses', '')}\n"
-                f"     · 연출 적용 방향: {assigned_pose_spec.get('creative_twist_for_target', '')}"
-            )
-        else:
-            pose_detail_ko = f"   - 포즈/앵글 디렉션: {pose_notes or '레퍼런스 무드를 확장한 새로운 카메라 앵글과 역동적 포징'}"
+    concept_combined = ", ".join(concept_presets)
+    if concept_ai:
+        concept_combined = f"{concept_combined} | Extracted Moodboard Concept: {concept_ai}" if concept_combined else concept_ai
+
+    tone_combined = ", ".join(tone_presets)
+    if tone_grade:
+        tone_combined = f"{tone_combined} | Extracted Color/Film Grade: {tone_grade}" if tone_combined else tone_grade
+
+    if prompt_lang == "ko":
+        el_lines = []
+        if active_elements:
+            el_lines.append("개별 검증된 제품 아트웍·디테일 명세 (저해상도 원본이더라도 선명하게 복원):")
+            for idx, item in enumerate(active_elements, start=1):
+                el_lines.append(
+                    f"  {idx}. [{item.get('category', 'detail').upper()}] {item.get('name', '항목')} "
+                    f"— 내용: {item.get('content', '')} | 위치: {item.get('location', '')} | 컬러/톤: {item.get('color_and_tone', '')}"
+                )
+        prod_detail_ko = "\n".join(p for p in ["\n".join(el_lines), product_notes.strip()] if p)
+
+        pose_block_ko = (
+            f"   - [이 컷에 배정된 카메라 앵글 & 포즈 ({assigned_pose_spec.get('file_name', '레퍼런스')})]\n"
+            f"     · 카메라 앵글/화각: {assigned_pose_spec.get('camera_angle', '')}\n"
+            f"     · 프레이밍 및 심도: {assigned_pose_spec.get('framing_and_depth', '')}\n"
+            f"     · 신체 동세 및 대형: {assigned_pose_spec.get('body_formation', '')}\n"
+            f"     · 연출 지침: 포즈 레퍼런스의 원래 옷과 배경은 버리고, 위 카메라 앵글과 동세 에너지만 가져와 새롭게 연출하세요."
+            if assigned_pose_spec
+            else "   - 포즈 및 카메라 앵글: 컨셉에 어울리는 역동적이고 감각적인 에디토리얼 포징 및 시점."
+        )
 
         if work_mode == "illustration":
-            model_sec_ko = (
-                f"1. 인물/모델 레퍼런스 ({model_img_count}장 - {', '.join(model_names) if model_names else '모델'}):\n"
-                f"   - 모델이 대상 제품(의류/신발)을 직접 착용한 모습으로 그리되, 화풍 레퍼런스와 동일한 수작업 일러스트 기법으로 묘사하세요.\n"
-                f"   - 인물 메모: {model_notes or '화풍 매체와 자연스럽게 어우러지도록 표현'}\n"
-                if (model_img_count > 0 or model_notes.strip())
-                else "1. 피사체 모드: 인물 없는 단독 제품 일러스트레이션 (대상 제품만 단독으로 렌더링).\n"
-            )
             return f"""
-[최우선 절대 규칙 - 원본 이미지 복사 금지 & 회화적 일러스트 변환]
-- 입력된 레퍼런스 이미지 중 어느 하나라도 원본 사진 그대로 복사하여 출력하는 것을 엄격히 금지합니다.
-- 반드시 '대상 제품 레퍼런스(TARGET PRODUCT)'의 형태와 디테일을 추출한 뒤, '화풍 레퍼런스(VISUAL STYLE)'의 회화적 붓터치·매체 질감으로 새롭게 그려낸 일러스트 작품을 생성하세요.
+[최우선 절대 규칙 - 레퍼런스 간섭 차단 & 회화적 일러스트 렌더링]
+- 입력 이미지를 원본 그대로 복사 출력하는 것을 엄격히 금지합니다.
+- 오직 [TARGET PRODUCT]의 디자인과 디테일을 100% 보존한 채, 아래 분리 추출된 컨셉·톤·앵글 지시사항에 맞춰 수작업 일러스트 아트워크로 새롭게 렌더링하세요.
 - 목표 화면 비율: {aspect_ratio} (총 {total_variations}장 중 {variation_index}번째 컷)
 
-레퍼런스 역할 매핑:
-{model_sec_ko}2. 대상 제품 레퍼런스 [Role: TARGET PRODUCT] ({product_img_count}장 - {', '.join(product_names) if product_names else '제품'}):
-   - 제품의 구조적·그래픽적 원본 디자인을 100% 보존하세요.
-   - 제품 및 아트웍 상세 명세:
-   {combined_product_ko or "모든 로고, 엠블럼, 패턴, 소재 질감, 컬러웨이를 제품 레퍼런스와 100% 동일하게 유지하세요."}
-3. 화풍·매체 스타일 레퍼런스 [Role: VISUAL STYLE] ({bg_img_count}장 - {', '.join(bg_names) if bg_names else '화풍'}):
-   - 이 이미지에 그려진 원래 사물은 지우고, 일러스트 기법과 종이/캔버스 질감만 가져와 대상 제품에 적용하세요.
-   - 화풍 및 매체 메모: {bg_notes or "레퍼런스 매체와 종이 배경의 질감을 충실히 반영한 수작업 일러스트 느낌"}
-4. 구도·각도·배치 레퍼런스 [Role: POSE & ANGLE REFERENCE] ({pose_img_count}장 - {', '.join(pose_names) if pose_names else '구도'}):
-{pose_detail_ko}
-   - 사용자 구도 메모: {pose_notes or '배정된 레퍼런스의 카메라 앵글과 배치 구도를 살리되 새로운 감각으로 재해석'}
+1. 대상 제품 [Role: TARGET PRODUCT] ({product_img_count}장 - {', '.join(product_names) if product_names else '제품'}):
+   - 실루엣, 절개선, 스티치, 소재 질감, UMBRO 로고, 패턴, 컬러 배치를 100% 선명하게 보존하세요.
+   {prod_detail_ko}
+2. 컨셉 & 스타일 방향 (사물 복사 없이 무드만 적용):
+   - {concept_combined or '현대적이고 감각적인 스포츠웨어 아트웍 일러스트'}
+3. 이미지 톤 · 색감 · 매체 질감 (피사체 간섭 배제, 순수 색채·질감만 적용):
+   - {tone_combined or '수작업 회화 붓터치와 고급 지류/캔버스 질감'}
+4. 모델 인물 특성 (착용 모델이 있는 경우 얼굴·체형·헤어만 반영):
+   - {model_bio or '인물 레퍼런스가 없는 경우 제품 단독 일러스트로 렌더링'}
+5. 구도 & 카메라 앵글:
+{pose_block_ko}
+6. 디렉터 추가 메모:
+   - {creative_notes or '제품의 정교한 디테일과 예술적 화풍이 완벽히 조화를 이루도록 제작'}
 """.strip()
 
-        prod_rule_ko = (
-            "2D CAD 레퍼런스는 정확한 절개선과 아트웍 위치 비율 기준으로 사용하고, 실사/디테일 컷은 원단 조직감, 주름, 빛 반사 및 자수·패치 디테일 기준으로 반영하세요."
-            if has_real_photo
-            else "2D CAD 레퍼런스의 절개선과 아트웍 위치를 정확히 따르면서, 실제 스포츠웨어·스트릿웨어 원단의 입체적인 주름과 질감을 사실적으로 구현하세요."
-        )
         return f"""
-[최우선 절대 규칙 - 가상 피팅 착용 강제 & 레퍼런스별 고유 앵글 변주]
-1. 입력된 레퍼런스 이미지 중 어느 하나라도 원본 사진 그대로 출력하는 것을 엄격히 금지합니다.
-2. '모델 레퍼런스(MODEL)'의 인물들이 반드시 '대상 제품 레퍼런스(TARGET PRODUCT)'의 의류/신발을 자신의 몸에 직접 착용(WEARING)한 새로운 캠페인 화보 사진을 생성하세요.
-3. 레퍼런스 속 인물이 원래 입고 있던 옷이나 신발은 완전히 제거하고 오직 '대상 제품'으로 교체 착용시키세요.
+[최우선 절대 규칙 - 레퍼런스 간섭 원천 차단 & 가상 피팅 착용 강제]
+1. 입력 이미지 중 어느 하나라도 원본 그대로 복사 출력하지 마세요.
+2. 각 레퍼런스 이미지는 오직 지정된 단일 속성(모델은 얼굴·체형만, 배경은 공간 구조만, 포즈는 카메라 앵글·동세만)만 추출하여 결합하며, 각 사진에 섞여 있던 다른 요소(모델 사진의 배경·옷, 포즈 사진의 옷·색감)는 100% 폐기합니다.
+3. 모델은 반드시 [TARGET PRODUCT]의 의류/신발을 자신의 몸과 발에 직접 착용(WEARING)해야 합니다.
 - 목표 화면 비율: {aspect_ratio} (총 {total_variations}장 중 {variation_index}번째 컷)
 
-레퍼런스 역할 매핑:
-1. 모델 레퍼런스 [Role: MODEL] ({model_img_count}장 - {', '.join(model_names) if model_names else '모델'}):
-   - 인물의 얼굴 이목구비, 헤어스타일, 체형, 피부 톤만을 추출하여 피사체 모델로 사용하세요.
-   - 모델 메모: {model_notes or "자연스러운 에디토리얼 표정과 분위기"}
-2. 대상 제품 레퍼런스 [Role: TARGET PRODUCT] ({product_img_count}장 - {', '.join(product_names) if product_names else '제품'}):
-   - 모델이 실제로 착용해야 할 핵심 제품입니다. {prod_rule_ko}
-   - 핵심 디테일 및 톤온톤 보존 규칙: 모든 개별 로고, 엠블럼, 패턴, 숫자, 텍스트, 패치, 미세한 톤온톤 디테일을 선명하게 보존하세요.
-   - 제품 및 아트웍 상세 명세:
-   {combined_product_ko or "모든 로고, 엠블럼, 패턴, 숫자, 텍스트, 패치, 컬러웨이를 레퍼런스와 동일하게 유지하세요."}
-3. 배경 및 무드 레퍼런스 [Role: BACKGROUND & MOOD] ({bg_img_count}장 - {', '.join(bg_names) if bg_names else '배경'}):
-   - 공간 분위기, 조명 방향, 그림자 깊이, 색감을 종합하여 모델과 자연스럽게 합성하세요.
-   - 배경 및 조명 메모: {bg_notes or "자연스러운 깊이감이 느껴지는 시네마틱 캠페인 조명"}
-4. 포즈 및 카메라 앵글 디렉션 [Role: ASSIGNED POSE & ANGLE] ({pose_img_count}장 - {', '.join(pose_names) if pose_names else 'AI 확장 제안'}):
-{pose_detail_ko}
-   - [중요 연출 지침] 배정된 레퍼런스의 카메라 앵글과 구도감을 정확히 살리되, 인물들의 세부 포즈와 인터랙션은 정적인 복제가 아닌 생동감 넘치는 새로운 화보 컷으로 재구성하세요.
-   - 사용자 추가 메모: {pose_notes or '레퍼런스 무드와 어우러지는 다양한 앵글 및 포징 적용'}
+1. 모델 인물 생체 특성 [MODEL_ONLY — 얼굴·체형·헤어·피부/눈동자 색만 추출]:
+   - {model_bio or '첨부된 모델 레퍼런스의 얼굴 이목구비, 헤어스타일, 체형, 피부 톤만 반영하고 기존 옷과 배경은 완전히 제거하세요.'}
+2. 대상 제품 [TARGET PRODUCT — 저해상도 보정 및 디테일 100% 보존]:
+   - 모델이 실제로 착용해야 할 핵심 아이템입니다. 흐릿하거나 작은 로고·패턴·봉제선도 선명하고 고해상도로 복원해 렌더링하세요.
+   {prod_detail_ko}
+3. 컨셉 및 스타일링 방향 [CONCEPT — 사물 복사 없이 스타일 무드만 적용]:
+   - {concept_combined or '모던하고 감각적인 에디토리얼 스포츠웨어 캠페인 컨셉'}
+4. 공간 및 배경 구조 [BACKGROUND_ONLY — 장소 구조만 반영]:
+   - {bg_arch or '컨셉에 어울리는 깊이감 있는 에디토리얼 공간 배경'}
+5. 이미지 톤 · 색보정 · 필름 질감 [TONE_ONLY — 피사체 없이 순수 색채/질감만 적용]:
+   - {tone_combined or '자연스러운 깊이감과 필름 라이크 컬러 그레이딩'}
+6. 카메라 앵글 및 포즈 디렉션 [POSE_ANGLE_ONLY — 앵글과 동세만 추출]:
+{pose_block_ko}
+7. 크리에이티브 디렉터 추가 메모:
+   - {creative_notes or '모든 요소가 한 장소에서 실제 촬영된 것처럼 자연스러운 빛과 그림자로 어우러지게 연출하세요.'}
 """.strip()
 
     # 영문 프롬프트 ("en")
     elements_block = format_selected_elements_for_prompt(extracted_elements or [])
-    combined_product_detail = "\n".join(
-        part for part in [elements_block, product_notes.strip()] if part
-    )
+    prod_detail_en = "\n".join(p for p in [elements_block, product_notes.strip()] if p)
 
-    if assigned_pose_spec:
-        pose_detail_en = (
-            f"   - [ASSIGNED REFERENCE ANGLE & COMPOSITION ANALYSIS ({assigned_pose_spec.get('file_name', 'Reference')})]\n"
-            f"     * Camera Angle & Perspective: {assigned_pose_spec.get('camera_angle', '')}\n"
-            f"     * Framing & Depth Layering: {assigned_pose_spec.get('framing_and_depth', '')}\n"
-            f"     * Group Formation & Poses: {assigned_pose_spec.get('group_formation_and_poses', '')}\n"
-            f"     * Creative Adaptation for This Cut: {assigned_pose_spec.get('creative_twist_for_target', '')}"
-        )
-    else:
-        pose_detail_en = f"   - Pose & Camera Angle Direction: {pose_notes or 'Expand upon the uploaded references mood with a distinct high/low camera angle and fresh group formation.'}"
+    pose_block_en = (
+        f"   - [ASSIGNED CAMERA ANGLE & POSE ({assigned_pose_spec.get('file_name', 'Reference')})]\n"
+        f"     * Camera Angle & Lens Perspective: {assigned_pose_spec.get('camera_angle', '')}\n"
+        f"     * Framing & Depth Layering: {assigned_pose_spec.get('framing_and_depth', '')}\n"
+        f"     * Body Formation & Gaze: {assigned_pose_spec.get('body_formation', '')}\n"
+        f"     * Disentanglement Rule: Discard original clothing and background from the pose reference; apply ONLY this camera angle and dynamic posture."
+        if assigned_pose_spec
+        else "   - Pose & Camera Angle: Dynamic, natural editorial posture and perspective fitting the concept."
+    )
 
     if work_mode == "illustration":
-        model_section = (
-            f"1. Optional Character/Model references [Role: MODEL] ({model_img_count} image(s) - {', '.join(model_names) if model_names else 'Model'}):\n"
-            f"   - Render the model wearing the TARGET PRODUCT on their body/feet, illustrated in the exact same hand-crafted technique as the style reference.\n"
-            f"   - Character notes: {model_notes or 'Match the artistic medium consistently.'}\n"
-            if (model_img_count > 0 or model_notes.strip())
-            else "1. Subject Mode: Standalone product illustration (no human model; render the target product alone).\n"
-        )
         return f"""
-[CRITICAL ANTI-COPY & ILLUSTRATION DIRECTIVE - DO NOT OUTPUT RAW INPUT IMAGES]
-- NEVER return or copy-paste any input reference image verbatim.
-- Synthesize a brand-new artistic illustration rendering the exact design of [Role: TARGET PRODUCT] using the painting/drawing medium and surface texture of [Role: VISUAL STYLE].
+[CRITICAL DIRECTIVE - ZERO CROSS-CONTAMINATION & ARTISTIC ILLUSTRATION]
+- NEVER copy-paste any input image verbatim.
+- Preserve 100% of [TARGET PRODUCT] structural and graphic details (reconstructing sharp logos, stitching, and textures even from low-resolution sources), and render it as a bespoke artistic illustration governed strictly by the disentangled Concept, Tone, and Angle attributes below.
 - Target aspect ratio: {aspect_ratio} (Cut {variation_index} of {total_variations})
 
-Reference role mapping:
-{model_section}2. Target Product references [Role: TARGET PRODUCT] ({product_img_count} image(s) - {', '.join(product_names) if product_names else 'Product'}):
-   - Preserve 100% of the original product's structural and graphic design without simplifying or redesigning any detail.
-   - Product & artwork details:
-   {combined_product_detail or "Keep all logos, emblems, patterns, materials, and colorways 100% faithful to the product references."}
-3. Visual Style & Medium references [Role: VISUAL STYLE] ({bg_img_count} image(s) - {', '.join(bg_names) if bg_names else 'Style'}):
-   - Discard the original object in this style image; extract ONLY its illustration technique and paper/canvas texture, and apply it to the TARGET PRODUCT.
-   - Style & medium notes: {bg_notes or "Faithful hand-painted/illustrated rendering matching the reference medium and paper backdrop."}
-4. Composition, Angle & Positioning [Role: ASSIGNED POSE & ANGLE] ({pose_img_count} image(s) - {', '.join(pose_names) if pose_names else 'Composition'}):
-{pose_detail_en}
-   - Additional composition notes: {pose_notes or 'Faithfully apply the assigned angle and framing while keeping the product artwork crisp.'}
+1. Target Product [Role: TARGET PRODUCT] ({product_img_count} image(s) - {', '.join(product_names) if product_names else 'Product'}):
+   - Reproduce exact silhouette, panel seams, stitching, materials, UMBRO logos, patterns, and color blocking with razor-sharp clarity.
+   {prod_detail_en}
+2. Concept & Aesthetic Direction (Style mood only, no object copying):
+   - {concept_combined or 'Contemporary editorial sportswear artwork illustration'}
+3. Image Tone, Color Grading & Artistic Medium (Pure color & medium texture only):
+   - {tone_combined or 'Hand-crafted illustration brushwork with rich paper/canvas texture'}
+4. Model Biometrics (If model reference is provided, render model wearing the product in the same artistic medium; otherwise standalone product):
+   - {model_bio or 'Standalone product illustration unless model reference is attached'}
+5. Composition & Camera Angle:
+{pose_block_en}
+6. Additional Creative Notes:
+   - {creative_notes or 'Harmonize exact product fidelity with expressive artistic medium.'}
 """.strip()
 
-    product_ref_rule = (
-        "Use 2D CAD references for exact cutlines, panel seams, and placement geometry, "
-        "and use real product/detail photos for fabric texture, drape, lighting response, and accurate artwork/patches."
-        if has_real_photo
-        else "Use 2D CAD references for exact cutlines, panel seams, and artwork placement geometry, "
-        "and render realistic sportswear/streetwear fabric grain, natural folds, and 3D volume."
-    )
-
     return f"""
-[CRITICAL VIRTUAL TRY-ON & REFERENCE-DRIVEN ANGLE VARIATION DIRECTIVE]
-1. NEVER output or copy-paste any input reference image verbatim.
-2. MANDATORY WEARING RULE: The people from [Role: MODEL] MUST be physically wearing the apparel/footwear from [Role: TARGET PRODUCT] on their bodies/feet inside the environment of [Role: BACKGROUND & MOOD].
-3. OUTFIT REPLACEMENT: Completely remove and replace whatever clothing or shoes the people were originally wearing in the Model or Pose reference images. Dress them strictly in the TARGET PRODUCT.
+[CRITICAL DIRECTIVE - STRICT FEATURE DISENTANGLEMENT & MANDATORY VIRTUAL TRY-ON]
+1. NEVER copy-paste any input image verbatim.
+2. ZERO CROSS-CONTAMINATION RULE: Each reference image contributes ONLY its designated attribute—Model contributes ONLY face/hair/body biometrics; Background contributes ONLY spatial architecture; Pose contributes ONLY camera angle & posture; Concept & Tone contribute ONLY style mood and color/film grading. Completely discard any other overlapping elements (such as original clothes, backgrounds, or unwanted color casts in model/pose photos).
+3. MANDATORY WEARING RULE: The subject(s) from [MODEL_ONLY] MUST be physically wearing the apparel/footwear from [TARGET PRODUCT] on their body/feet.
 - Target aspect ratio: {aspect_ratio} (Cut {variation_index} of {total_variations})
 
-Reference role mapping:
-1. Model references [Role: MODEL] ({model_img_count} image(s) - {', '.join(model_names) if model_names else 'Model'}):
-   - Extract ONLY these individuals' facial identities, hair, body builds, and skin tones. Ignore their original outfits.
-   - Model notes: {model_notes or "Natural editorial expression and presence."}
-2. Target Product references [Role: TARGET PRODUCT] ({product_img_count} image(s) - {', '.join(product_names) if product_names else 'Product'}):
-   - This is the exact garment/footwear the models MUST wear. {product_ref_rule}
-   - CRITICAL DETAIL & TONE-ON-TONE RULE: Preserve every individual logo, emblem, pattern, number, text, trim, patch, and subtle tone-on-tone detail clearly.
-   - Product & artwork details:
-   {combined_product_detail or "Keep all logos, emblems, patterns, numbers, texts, patches, trims, and colorways faithful to the references."}
-3. Background & Mood references [Role: BACKGROUND & MOOD] ({bg_img_count} image(s) - {', '.join(bg_names) if bg_names else 'Background'}):
-   - Place the dressed models inside this environment, synthesizing lighting direction, shadows, depth, and color grading.
-   - Background & lighting notes: {bg_notes or "Moody, cinematic campaign lighting with natural depth."}
-4. Assigned Camera Angle & Pose Direction [Role: ASSIGNED POSE & ANGLE] ({pose_img_count} image(s) - {', '.join(pose_names) if pose_names else 'Extended Proposal'}):
-{pose_detail_en}
-   - [CRITICAL COMPOSITION RULE] Adopt the distinct camera angle and spatial perspective analyzed from this assigned reference, while re-choreographing the models' specific poses and group interactions so it feels like a fresh, authentic campaign shot rather than a stiff duplicate.
-   - Additional user notes: {pose_notes or 'Apply varied camera angles and dynamic crew posing matching the reference vibe.'}
+1. Model Biometric Identity [MODEL_ONLY — Face, Eyes, Skin, Hair, Build ONLY; Ignore Original Clothes & Background]:
+   - {model_bio or 'Extract ONLY the facial features, eye color, skin tone, hair color/style, and body build from the model reference(s). Strip away all original clothing and background.'}
+2. Target Product [TARGET PRODUCT — Upscaled & Sharp Detail Reconstruction]:
+   - This is the exact garment/footwear the model MUST wear. Reconstruct all logos, emblems, patterns, stitching lines, and fabric textures sharply even if the source image was low-resolution.
+   {prod_detail_en}
+3. Concept & Styling Direction [CONCEPT — Cultural & Aesthetic Mood ONLY]:
+   - {concept_combined or 'Modern, high-craft editorial sportswear campaign concept'}
+4. Spatial Environment & Architecture [BACKGROUND_ONLY — Location Structure ONLY]:
+   - {bg_arch or 'Cohesive architectural or outdoor campaign setting matching the concept'}
+5. Image Tone, Color Grading & Film/Print Texture [TONE_ONLY — Pure Color & Surface Grade ONLY]:
+   - {tone_combined or 'Cinematic editorial color grading with natural shadow depth'}
+6. Camera Angle & Pose Direction [POSE_ANGLE_ONLY — Camera Pitch, Lens & Choreography ONLY]:
+{pose_block_en}
+7. Additional Director Notes:
+   - {creative_notes or 'Unify lighting, shadows, and perspective so the dressed model naturally inhabits the space under the specified color grade.'}
 """.strip()
