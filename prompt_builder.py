@@ -259,6 +259,7 @@ def build_campaign_prompt(
     variation_index: int = 1,
     total_variations: int = 1,
     extracted_elements: list[dict[str, Any]] | None = None,
+    work_mode: str = "editorial",  # <-- 이 줄이 반드시 있어야 합니다
 ) -> str:
     product_ref_rule = (
         "Use 2D CAD references for exact cutlines, panel seams, and placement geometry, "
