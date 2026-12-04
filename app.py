@@ -37,34 +37,27 @@ st.set_page_config(page_title="Umbro Campaign Studio", layout="wide")
 def enable_shortcut_paste_bridge() -> None:
     """
     별도 버튼 없이 Ctrl+V / Cmd+V 단축키로 클립보드 이미지를
-    현재 포커스(또는 마우스 호버)된 섹션의 st.file_uploader에 자동 주입합니다.
+    마지막으로 클릭한 섹션의 st.file_uploader에 1회만 정확히 주입합니다.
     """
     components.html(
         """
         <script>
         (function() {
             const parentDoc = window.parent.document;
-            if (parentDoc.__umbroShortcutPasteInstalled) return;
-            parentDoc.__umbroShortcutPasteInstalled = true;
+            if (parentDoc.__umbroShortcutPasteV2) return;
+            parentDoc.__umbroShortcutPasteV2 = true;
 
-            let hoveredUploader = null;
-            let focusedUploader = null;
+            let activeUploader = null;
 
             function getAllUploaders() {
                 return Array.from(parentDoc.querySelectorAll('[data-testid="stFileUploader"]'));
             }
 
-            // 마우스가 올라간 업로더 추적
-            parentDoc.addEventListener('mouseover', function(e) {
-                const up = e.target.closest('[data-testid="stFileUploader"]');
-                if (up) hoveredUploader = up;
-            }, true);
-
-            // 클릭한 영역에서 가장 가까운 업로더 추적
-            parentDoc.addEventListener('click', function(e) {
-                const up = e.target.closest('[data-testid="stFileUploader"]');
-                if (up) {
-                    focusedUploader = up;
+            // 사용자가 클릭한 위치에서 가장 가까운 업로더 기억
+            parentDoc.addEventListener('mousedown', function(e) {
+                const directUp = e.target.closest('[data-testid="stFileUploader"]');
+                if (directUp) {
+                    activeUploader = directUp;
                     return;
                 }
                 const uploaders = getAllUploaders();
@@ -81,43 +74,54 @@ def enable_shortcut_paste_bridge() -> None:
                         best = u;
                     }
                 });
-                if (best) focusedUploader = best;
+                if (best) activeUploader = best;
             }, true);
 
             parentDoc.addEventListener('paste', function(e) {
                 const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
                 if (tag === 'input' || tag === 'textarea') return;
 
+                // 1) 이미 Streamlit 기본 file_uploader 내부에 포커스가 있다면 내장 기능에 맡기고 중복 실행 방지
+                if (e.target && e.target.closest('[data-testid="stFileUploader"]')) {
+                    return;
+                }
+
                 const clipboardData = e.clipboardData || window.parent.clipboardData;
                 if (!clipboardData || !clipboardData.items) return;
 
-                const imageFiles = [];
+                // 2) 클립보드에 이미지와 파일 참조가 동시에 있을 때 첫 번째 이미지 1개만 추출
+                let singleImageFile = null;
                 for (let i = 0; i < clipboardData.items.length; i++) {
                     const item = clipboardData.items[i];
-                    if (item.type && item.type.startsWith('image/')) {
+                    if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
                         const blob = item.getAsFile();
                         if (blob) {
                             const ext = (item.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
                             const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
-                            const file = new File([blob], `pasted_${stamp}_${i + 1}.${ext}`, { type: item.type });
-                            imageFiles.push(file);
+                            singleImageFile = new File([blob], `pasted_${stamp}.${ext}`, { type: item.type });
+                            break;
                         }
                     }
                 }
 
-                if (!imageFiles.length) return;
+                if (!singleImageFile) return;
 
                 const uploaders = getAllUploaders();
                 if (!uploaders.length) return;
 
-                // 순서: 0=모델, 1=배경, 2=제품, 3=포즈 (기본값은 2=제품)
-                const targetUploader = hoveredUploader || focusedUploader || uploaders[2] || uploaders[0];
+                // 마지막 클릭 섹션 우선, 없으면 기본값은 2번(제품 레퍼런스, 인덱스 2)
+                const targetUploader = (activeUploader && parentDoc.body.contains(activeUploader))
+                    ? activeUploader
+                    : (uploaders[2] || uploaders[0]);
+
                 const fileInput = targetUploader.querySelector('input[type="file"]');
                 if (!fileInput) return;
 
                 e.preventDefault();
+                e.stopPropagation();
+
                 const dt = new DataTransfer();
-                imageFiles.forEach(f => dt.items.add(f));
+                dt.items.add(singleImageFile);
                 fileInput.files = dt.files;
                 fileInput.dispatchEvent(new Event('change', { bubbles: true }));
             }, true);
@@ -127,7 +131,6 @@ def enable_shortcut_paste_bridge() -> None:
         height=0,
         width=0,
     )
-
 
 def get_secret_or_env(key: str) -> str:
     try:
