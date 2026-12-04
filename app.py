@@ -1205,15 +1205,13 @@ btn_label = (
 
 
 if st.button(btn_label, type="primary"):
-    labeled_imgs: list[tuple[str, str]] = (
+    base_labeled_imgs: list[tuple[str, str]] = (
         [("MODEL (Subject Identity Only - Replace Outfit)", str(p)) for p in selected_models]
         + [("TARGET PRODUCT (Must Be Worn / Rendered)", str(p)) for p in selected_products]
         + [("VISUAL STYLE / BACKGROUND & MOOD", str(p)) for p in selected_bgs]
-        + [("POSE & FRAMING REFERENCE (Ignore Original Outfit)", str(p)) for p in selected_poses]
     )
-    all_imgs = [p for _, p in labeled_imgs]
 
-    if not all_imgs:
+    if not (base_labeled_imgs or selected_poses):
         st.warning("최소 1장 이상의 레퍼런스 이미지를 선택하거나 업로드해 주세요.")
     else:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1230,15 +1228,34 @@ if st.button(btn_label, type="primary"):
 
         for idx in range(1, num_images + 1):
             status_box.info(f"{num_images}장 중 {idx}번째 컷 생성 중... (엔진: {model_id})")
+
+            # 컷마다 포즈 레퍼런스 고착을 막기 위해:
+            # 홀수 컷(1,3,5)은 포즈 레퍼런스 중 1장만 순환 참고, 짝수 컷(2,4,6)은 이미지 없이 텍스트 앵글 디렉션만으로 자유 창작
+            active_pose_paths: list[Path] = []
+            if selected_poses:
+                if idx % 2 == 1:
+                    picked_pose = selected_poses[((idx - 1) // 2) % len(selected_poses)]
+                    active_pose_paths = [picked_pose]
+
+            step_labeled_imgs = base_labeled_imgs + [
+                ("POSE & VIBE INSPIRATION (Mood Only - Vary Camera Angle & Formation)", str(p))
+                for p in active_pose_paths
+            ]
+            step_all_imgs = [p for _, p in step_labeled_imgs]
+
             if st.session_state.prompt_manually_edited and st.session_state.prompt_editor_text.strip():
                 prompt = st.session_state.prompt_editor_text.strip()
+                angle_hints = [
+                    "High-angle top-down bird's-eye camera perspective looking down at the group",
+                    "Dramatic low-angle wide-angle shot looking upward from floor level",
+                    "Dynamic walking/candid motion shot from a diagonal perspective",
+                    "Tight layered medium-closeup group shot with foreground/background depth",
+                    "Multi-level staggered heights (sitting, crouching, standing) with tilted framing",
+                    "Wide-angle perspective with 1-2 models close to the lens and others spread behind",
+                ]
+                chosen_angle = angle_hints[(idx - 1) % len(angle_hints)]
                 if num_images > 1:
-                    var_note = (
-                        f"\n\n[배치 변주 {idx}/{num_images}: 입력 이미지를 그대로 복사하지 말고, 모델이 대상 제품을 반드시 착용한 상태에서 카메라 각도·자세에 자연스러운 변화를 주세요.]"
-                        if prompt_lang == "ko"
-                        else f"\n\n[Batch Variation {idx} of {num_images}: Never copy-paste input images verbatim. Ensure the model is wearing the TARGET PRODUCT with subtle natural variation in angle and posture.]"
-                    )
-                    prompt += var_note
+                    prompt += f"\n\n[Cut {idx}/{num_images} Mandatory Camera & Pose Direction: {chosen_angle}. Do NOT repeat the same eye-level static layout.]"
             else:
                 prompt = build_campaign_prompt(
                     model_names=[p.stem for p in selected_models],
@@ -1251,9 +1268,9 @@ if st.button(btn_label, type="primary"):
                     bg_names=[p.stem for p in selected_bgs],
                     bg_notes=bg_notes,
                     bg_img_count=len(selected_bgs),
-                    pose_names=[p.stem for p in selected_poses],
+                    pose_names=[p.stem for p in active_pose_paths],
                     pose_notes=pose_notes,
-                    pose_img_count=len(selected_poses),
+                    pose_img_count=len(active_pose_paths),
                     aspect_ratio=aspect_ratio,
                     variation_index=idx,
                     total_variations=num_images,
@@ -1265,14 +1282,14 @@ if st.button(btn_label, type="primary"):
                 api_key = resolve_api_key()
                 saved_path = generate_campaign_image(
                     prompt=prompt,
-                    image_paths=all_imgs,
+                    image_paths=step_all_imgs,
                     output_dir=str(outputs_dir),
                     model_id=model_id,
                     aspect_ratio=aspect_ratio,
                     label_prefix=label_prefix,
                     index=idx,
                     api_key=api_key,
-                    labeled_images=labeled_imgs,
+                    labeled_images=step_labeled_imgs,
                 )
                 generated_batch.append(saved_path)
                 st.session_state.history.insert(0, saved_path)
@@ -1281,7 +1298,7 @@ if st.button(btn_label, type="primary"):
                     os.environ["GEMINI_API_KEY"] = api_key
                 saved_path = generate_campaign_image(
                     prompt=prompt,
-                    image_paths=all_imgs,
+                    image_paths=step_all_imgs,
                     output_dir=str(outputs_dir),
                     model_id=model_id,
                     aspect_ratio=aspect_ratio,
