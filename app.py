@@ -515,7 +515,50 @@ bg_dir = asset_root / "backgrounds"
 poses_dir = asset_root / "poses"
 
 outputs_dir = Path(output_dir_str.strip() or "./outputs")
+records_dir = outputs_dir / "_records"
+records_dir.mkdir(parents=True, exist_ok=True)
+RECORDS_INDEX_FILE = records_dir / "history_records.json"
 
+
+def load_archive_records() -> list[dict]:
+    if not RECORDS_INDEX_FILE.exists():
+        return []
+    try:
+        data = json.loads(RECORDS_INDEX_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_archive_record(record: dict) -> None:
+    records = load_archive_records()
+    records.insert(0, record)
+    # 최근 100건까지 보관
+    RECORDS_INDEX_FILE.write_text(
+        json.dumps(records[:100], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def recover_untracked_outputs(out_dir: Path) -> list[Path]:
+    """메타데이터 기록 이전이나 새로고침으로 유실된 outputs 폴더 내 기존 PNG 파일 스캔"""
+    if not out_dir.exists():
+        return []
+    pngs = [
+        p for p in out_dir.glob("*.png")
+        if p.is_file()
+    ]
+    return sorted(pngs, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def create_full_backup_zip(out_dir: Path) -> bytes:
+    """생성 결과물 + 저장된 레퍼런스 + 프롬프트 JSON 기록을 하나의 ZIP 파일로 압축"""
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in out_dir.rglob("*"):
+            if p.is_file() and "_uploads" not in p.parts:
+                zf.write(p, arcname=str(p.relative_to(out_dir)))
+    return buf.getvalue()
 session_upload_root = outputs_dir / "_uploads" / st.session_state.session_id
 
 
