@@ -1425,7 +1425,40 @@ if st.button(btn_label, type="primary"):
                             key=f"dl_{st.session_state.session_id}_{uniq}_{i}_{p_obj.name}",
 
                         )
+if generated_batch:
+            # 영구 보관용 레퍼런스 사본 폴더 생성 (세션 임시 폴더와 분리)
+            batch_ref_dir = records_dir / f"{ts}_{uniq}_refs"
+            batch_ref_dir.mkdir(parents=True, exist_ok=True)
 
+            def _snapshot_refs(paths: list[Path], sub: str) -> list[str]:
+                saved = []
+                sub_dir = batch_ref_dir / sub
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                for src in paths:
+                    if src.exists():
+                        dst = sub_dir / src.name
+                        shutil.copy2(src, dst)
+                        saved.append(str(dst))
+                return saved
+
+            record_entry = {
+                "id": f"{ts}_{uniq}",
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "work_mode": work_mode,
+                "model_id": model_id,
+                "aspect_ratio": aspect_ratio,
+                "prompt": prompt,
+                "model_notes": model_notes,
+                "product_notes": product_notes,
+                "bg_notes": bg_notes,
+                "pose_notes": pose_notes,
+                "ref_models": _snapshot_refs(selected_models, "models"),
+                "ref_products": _snapshot_refs(selected_products, "products"),
+                "ref_bgs": _snapshot_refs(selected_bgs, "backgrounds"),
+                "ref_poses": _snapshot_refs(selected_poses, "poses"),
+                "outputs": generated_batch,
+            }
+            save_archive_record(record_entry)
 
 
 st.divider()
