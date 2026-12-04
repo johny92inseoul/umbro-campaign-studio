@@ -1110,136 +1110,70 @@ st.divider()
 
 
 with st.expander("최종 프롬프트 미리보기 및 수동 편집 (영문 / 국문 모두 가능)", expanded=False):
-
     p_top_col1, p_top_col2, p_top_col3 = st.columns([2, 3, 1.5])
-
     with p_top_col1:
-
         prompt_lang_label = st.radio(
-
             "기본 프롬프트 언어",
-
             options=["영문 (English)", "국문 (한국어)"],
-
             horizontal=True,
-
             key="prompt_lang_radio",
-
         )
-
         prompt_lang = "ko" if prompt_lang_label.startswith("국문") else "en"
 
-
-
     auto_preview_prompt = build_campaign_prompt(
-
         model_names=[p.stem for p in selected_models],
-
         model_notes=model_notes,
-
         model_img_count=len(selected_models),
-
         product_names=[p.stem for p in selected_products],
-
         product_notes=product_notes,
-
         product_img_count=len(selected_products),
-
         has_real_photo=has_real_photo,
-
         bg_names=[p.stem for p in selected_bgs],
-
         bg_notes=bg_notes,
-
         bg_img_count=len(selected_bgs),
-
         pose_names=[p.stem for p in selected_poses],
-
         pose_notes=pose_notes,
-
         pose_img_count=len(selected_poses),
-
         aspect_ratio=aspect_ratio,
-
         variation_index=1,
-
         total_variations=num_images,
-
         extracted_elements=st.session_state.extracted_elements,
-
         work_mode=work_mode,
-
         prompt_lang=prompt_lang,
-
     )
-
-
 
     if not st.session_state.prompt_manually_edited:
-
         st.session_state.prompt_editor_text = auto_preview_prompt
-
     st.session_state.last_auto_prompt = auto_preview_prompt
 
-
-
     def _on_prompt_editor_change() -> None:
-
         current = st.session_state.prompt_editor_text.strip()
-
         auto_val = st.session_state.last_auto_prompt.strip()
-
         st.session_state.prompt_manually_edited = bool(current and current != auto_val)
 
-
-
     with p_top_col2:
-
         if st.session_state.prompt_manually_edited:
-
             st.warning("수동 편집 모드 활성 — 입력하신 영문/국문 프롬프트가 우선 적용됩니다.")
-
         else:
-
             st.caption("자동 동기화 활성 — 영문 또는 국문으로 자유롭게 수정할 수 있습니다.")
-
     with p_top_col3:
-
         if st.button("자동 프롬프트로 초기화", use_container_width=True):
-
             st.session_state.prompt_manually_edited = False
-
             st.session_state.prompt_editor_text = auto_preview_prompt
-
             st.rerun()
 
-
-
     st.text_area(
-
         "생성 모델에 전달될 최종 프롬프트 (영문·국문·혼용 모두 자유롭게 입력/수정 가능)",
-
         key="prompt_editor_text",
-
         height=280,
-
         on_change=_on_prompt_editor_change,
-
     )
 
-
-
 btn_label = (
-
     f"일러스트 아트워크 {num_images}장 생성"
-
     if is_illus
-
     else f"캠페인 화보 {num_images}장 생성"
-
 )
-
-
 
 if st.button(btn_label, type="primary"):
     base_labeled_imgs: list[tuple[str, str]] = (
@@ -1263,7 +1197,6 @@ if st.button(btn_label, type="primary"):
         analyzed_poses: list[dict] = []
         extended_suggestions: list[dict] = []
 
-        # 1단계: 첨부된 포즈 레퍼런스가 있다면 각 이미지의 고유 앵글·구도·포징을 개별 분석
         if selected_poses:
             with st.spinner(f"첨부된 포즈 레퍼런스 {len(selected_poses)}장의 고유 카메라 앵글과 구도를 개별 분석 중입니다..."):
                 try:
@@ -1280,22 +1213,19 @@ if st.button(btn_label, type="primary"):
         progress_bar = st.progress(0)
         status_box = st.empty()
         generated_batch = []
+        last_used_prompt = ""
 
         for idx in range(1, num_images + 1):
-            # 2단계: 각 컷(idx)에 서로 다른 포즈 레퍼런스 1장 + 해당 이미지의 분석된 앵글 명세를 1:1 매핑
             active_pose_paths: list[Path] = []
             assigned_spec: dict | None = None
 
             if selected_poses:
                 if idx <= len(selected_poses):
-                    # 1번~N번 컷은 각 레퍼런스 이미지의 고유 앵글을 1:1로 전담
                     p_idx = idx - 1
                     active_pose_paths = [selected_poses[p_idx]]
                     if p_idx < len(analyzed_poses):
                         assigned_spec = analyzed_poses[p_idx]
                 else:
-                    # 업로드한 포즈 레퍼런스 장수보다 더 많은 컷을 생성할 때는
-                    # 분석된 무드를 바탕으로 AI가 도출한 확장 앵글(탑뷰/로우앵글 등) 제안 적용
                     ext_idx = idx - len(selected_poses) - 1
                     if ext_idx < len(extended_suggestions):
                         ext_item = extended_suggestions[ext_idx]
@@ -1360,6 +1290,8 @@ if st.button(btn_label, type="primary"):
                     prompt_lang=prompt_lang,
                     assigned_pose_spec=assigned_spec,
                 )
+            last_used_prompt = prompt
+
             try:
                 saved_path = generate_campaign_image(
                     prompt=prompt,
@@ -1393,40 +1325,8 @@ if st.button(btn_label, type="primary"):
 
             progress_bar.progress(idx / num_images)
 
-
         status_box.success(f"총 {len(generated_batch)}장 생성 완료! 저장 위치: {outputs_dir}")
-
         if generated_batch:
-
-            st.subheader("이번 배치 생성 결과")
-
-            cols = st.columns(min(len(generated_batch), 3))
-
-            for i, img_path in enumerate(generated_batch):
-
-                with cols[i % len(cols)]:
-
-                    p_obj = Path(img_path)
-
-                    st.image(img_path, caption=p_obj.name, use_container_width=True)
-
-                    if p_obj.exists():
-
-                        st.download_button(
-
-                            label="다운로드",
-
-                            data=p_obj.read_bytes(),
-
-                            file_name=p_obj.name,
-
-                            mime="image/png",
-
-                            key=f"dl_{st.session_state.session_id}_{uniq}_{i}_{p_obj.name}",
-
-                        )
-if generated_batch:
-            # 영구 보관용 레퍼런스 사본 폴더 생성 (세션 임시 폴더와 분리)
             batch_ref_dir = records_dir / f"{ts}_{uniq}_refs"
             batch_ref_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1447,7 +1347,7 @@ if generated_batch:
                 "work_mode": work_mode,
                 "model_id": model_id,
                 "aspect_ratio": aspect_ratio,
-                "prompt": prompt,
+                "prompt": last_used_prompt,
                 "model_notes": model_notes,
                 "product_notes": product_notes,
                 "bg_notes": bg_notes,
@@ -1460,8 +1360,20 @@ if generated_batch:
             }
             save_archive_record(record_entry)
 
-
-st.divider()
+            st.subheader("이번 배치 생성 결과")
+            cols = st.columns(min(len(generated_batch), 3))
+            for i, img_path in enumerate(generated_batch):
+                with cols[i % len(cols)]:
+                    p_obj = Path(img_path)
+                    st.image(img_path, caption=p_obj.name, use_container_width=True)
+                    if p_obj.exists():
+                        st.download_button(
+                            label="다운로드",
+                            data=p_obj.read_bytes(),
+                            file_name=p_obj.name,
+                            mime="image/png",
+                            key=f"dl_{st.session_state.session_id}_{uniq}_{i}_{p_obj.name}",
+                        )
 
 st.divider()
 hist_head_col1, hist_head_col2 = st.columns([3, 1])
@@ -1494,7 +1406,7 @@ if archive_records:
                     st.session_state.prompt_editor_text = rec.get("prompt", "")
                     st.session_state.prompt_manually_edited = True
                     st.session_state.product_notes_input = rec.get("product_notes", "")
-                    st.success("프롬프트와 제품 메모가 상단 편집창에 복원되었습니다! 레퍼런스 이미지를 확인 후 바로 생성할 수 있습니다.")
+                    st.success("프롬프트와 제품 메모가 상단 편집창에 복원되었습니다!")
                     st.rerun()
 
             with r_col2:
@@ -1526,7 +1438,6 @@ if archive_records:
                             key=f"arc_dl_{rec['id']}_{i}_{p_obj.name}",
                         )
 
-# 메타데이터 기록 이전이거나 디스크에만 남아있는 과거 이미지 자동 복구 표시
 tracked_paths = {
     str(Path(p).resolve())
     for rec in archive_records
