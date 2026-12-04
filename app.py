@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 import streamlit as st
+import streamlit.components.v1 as components
 from prompt_builder import (
     analyze_product_artwork_items,
     build_campaign_prompt,
@@ -31,6 +32,101 @@ IMAGE_MODEL_PRESETS = {
 }
 
 st.set_page_config(page_title="Umbro Campaign Studio", layout="wide")
+
+
+def enable_shortcut_paste_bridge() -> None:
+    """
+    별도 버튼 없이 Ctrl+V / Cmd+V 단축키로 클립보드 이미지를
+    현재 포커스(또는 마우스 호버)된 섹션의 st.file_uploader에 자동 주입합니다.
+    """
+    components.html(
+        """
+        <script>
+        (function() {
+            const parentDoc = window.parent.document;
+            if (parentDoc.__umbroShortcutPasteInstalled) return;
+            parentDoc.__umbroShortcutPasteInstalled = true;
+
+            let hoveredUploader = null;
+            let focusedUploader = null;
+
+            function getAllUploaders() {
+                return Array.from(parentDoc.querySelectorAll('[data-testid="stFileUploader"]'));
+            }
+
+            // 마우스가 올라간 업로더 추적
+            parentDoc.addEventListener('mouseover', function(e) {
+                const up = e.target.closest('[data-testid="stFileUploader"]');
+                if (up) hoveredUploader = up;
+            }, true);
+
+            // 클릭한 영역에서 가장 가까운 업로더 추적
+            parentDoc.addEventListener('click', function(e) {
+                const up = e.target.closest('[data-testid="stFileUploader"]');
+                if (up) {
+                    focusedUploader = up;
+                    return;
+                }
+                const uploaders = getAllUploaders();
+                if (!uploaders.length) return;
+                let best = null;
+                let bestDist = Infinity;
+                uploaders.forEach(u => {
+                    const rect = u.getBoundingClientRect();
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+                    const dist = Math.hypot(e.clientX - cx, e.clientY - cy);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = u;
+                    }
+                });
+                if (best) focusedUploader = best;
+            }, true);
+
+            parentDoc.addEventListener('paste', function(e) {
+                const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+                if (tag === 'input' || tag === 'textarea') return;
+
+                const clipboardData = e.clipboardData || window.parent.clipboardData;
+                if (!clipboardData || !clipboardData.items) return;
+
+                const imageFiles = [];
+                for (let i = 0; i < clipboardData.items.length; i++) {
+                    const item = clipboardData.items[i];
+                    if (item.type && item.type.startsWith('image/')) {
+                        const blob = item.getAsFile();
+                        if (blob) {
+                            const ext = (item.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+                            const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+                            const file = new File([blob], `pasted_${stamp}_${i + 1}.${ext}`, { type: item.type });
+                            imageFiles.push(file);
+                        }
+                    }
+                }
+
+                if (!imageFiles.length) return;
+
+                const uploaders = getAllUploaders();
+                if (!uploaders.length) return;
+
+                // 순서: 0=모델, 1=배경, 2=제품, 3=포즈 (기본값은 2=제품)
+                const targetUploader = hoveredUploader || focusedUploader || uploaders[2] || uploaders[0];
+                const fileInput = targetUploader.querySelector('input[type="file"]');
+                if (!fileInput) return;
+
+                e.preventDefault();
+                const dt = new DataTransfer();
+                imageFiles.forEach(f => dt.items.add(f));
+                fileInput.files = dt.files;
+                fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+            }, true);
+        })();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
 
 
 def get_secret_or_env(key: str) -> str:
@@ -74,6 +170,7 @@ def check_access_gate() -> None:
 
 
 check_access_gate()
+enable_shortcut_paste_bridge()
 
 if "session_id" not in st.session_state:
     st.session_state.session_id = uuid.uuid4().hex[:8]
@@ -89,7 +186,7 @@ if "user_api_key" not in st.session_state:
     st.session_state.user_api_key = ""
 
 st.title("Umbro Campaign Studio")
-st.caption("다중 레퍼런스와 개별 아트웍·디테일 추출을 결합해 실사 캠페인 화보 및 제품 일러스트를 생성합니다.")
+st.caption("다중 레퍼런스와 개별 아트웍·디테일 추출을 결합해 실사 캠페인 화보 및 제품 일러스트를 생성합니다. (업로드 영역 위에서 Ctrl+V / Cmd+V 붙여넣기 지원)")
 
 with st.sidebar:
     st.header("1. 작업 모드 및 엔진")
@@ -214,7 +311,7 @@ with col1:
     model_header = (
         "1. 모델 레퍼런스 (일러스트 변환 시 선택사항)"
         if is_illus
-        else "1. 모델 레퍼런스 (선택 + 업로드)"
+        else "1. 모델 레퍼런스 (선택 · 업로드 · Ctrl+V)"
     )
     st.subheader(model_header)
     selected_models_folder = st.multiselect(
@@ -223,7 +320,7 @@ with col1:
         format_func=lambda p: format_rel(p, models_dir),
     )
     uploaded_models = st.file_uploader(
-        "모델 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        "모델 이미지 업로드 (영역 위에서 Ctrl+V / Cmd+V 붙여넣기 가능)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_models",
@@ -240,7 +337,7 @@ with col1:
     bg_header = (
         "3. 화풍·매체 스타일 레퍼런스 (수채화·유화·파스텔 등)"
         if is_illus
-        else "3. 배경 컨셉 레퍼런스 (선택 + 업로드)"
+        else "3. 배경 컨셉 레퍼런스 (선택 · 업로드 · Ctrl+V)"
     )
     st.subheader(bg_header)
     selected_bgs_folder = st.multiselect(
@@ -249,7 +346,7 @@ with col1:
         format_func=lambda p: format_rel(p, bg_dir),
     )
     uploaded_bgs = st.file_uploader(
-        "배경/화풍 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        "배경/화풍 이미지 업로드 (영역 위에서 Ctrl+V / Cmd+V 붙여넣기 가능)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_bgs",
@@ -268,14 +365,14 @@ with col1:
     )
 
 with col2:
-    st.subheader("2. 제품 레퍼런스 (선택/업로드 + 개별 아트웍 추출)")
+    st.subheader("2. 제품 레퍼런스 (선택 · 업로드 · Ctrl+V + 아트웍 추출)")
     selected_products_folder = st.multiselect(
         "폴더 내 제품 2D CAD·실사·디테일 컷 선택",
         options=product_files,
         format_func=lambda p: format_rel(p, products_dir),
     )
     uploaded_products = st.file_uploader(
-        "제품 CAD·실사·디테일 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        "제품 이미지 업로드 (영역 위에서 Ctrl+V / Cmd+V 붙여넣기 가능)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_products",
@@ -398,7 +495,7 @@ with col2:
     pose_header = (
         "4. 구도·각도·배치 레퍼런스 (신발 배치/앵글 기준)"
         if is_illus
-        else "4. 포즈 레퍼런스 (선택 + 업로드)"
+        else "4. 포즈 레퍼런스 (선택 · 업로드 · Ctrl+V)"
     )
     st.subheader(pose_header)
     selected_poses_folder = st.multiselect(
@@ -407,7 +504,7 @@ with col2:
         format_func=lambda p: format_rel(p, poses_dir),
     )
     uploaded_poses = st.file_uploader(
-        "포즈/구도 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        "포즈/구도 이미지 업로드 (영역 위에서 Ctrl+V / Cmd+V 붙여넣기 가능)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key="upload_poses",
