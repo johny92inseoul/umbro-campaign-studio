@@ -1,363 +1,541 @@
-import json
+import os
 import re
+import uuid
+from datetime import datetime
 from pathlib import Path
-from typing import Any
-from PIL import Image
-from google import genai
-from google.genai import types
+import streamlit as st
+from prompt_builder import (
+    analyze_product_artwork_items,
+    build_campaign_prompt,
+    crop_element_thumbnail,
+)
+from image_generator import generate_campaign_image, get_api_key as _default_get_api_key
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+CATEGORY_LABELS = {
+    "all": "전체",
+    "logo": "로고",
+    "emblem": "엠블럼",
+    "pattern": "패턴/무늬",
+    "number": "숫자",
+    "text": "텍스트",
+    "detail": "디테일/패치/스트라이프",
+}
+
+IMAGE_MODEL_PRESETS = {
+    "스튜디오 화보·고정밀 (Gemini 3 Pro Image)": "gemini-3-pro-image",
+    "고효율 밸런스·다중합성 (Nano Banana 2.1)": "gemini-nano-banana-2.1",
+    "일러스트·화풍 변환 (Gemini 3.1 Flash Image)": "gemini-3.1-flash-image",
+    "초고속 시안 테스트 (Gemini 3.1 Flash-Lite Image)": "gemini-3.1-flash-lite-image",
+    "직접 입력 (Custom Model ID)": "custom",
+}
+
+st.set_page_config(page_title="Umbro Campaign Studio", layout="wide")
 
 
-def _extract_json_payload(raw_text: str) -> dict[str, Any]:
-    text = (raw_text or "").strip()
-    if not text:
-        return {"summary": "", "elements": []}
-
-    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
-    if fenced:
-        text = fenced.group(1).strip()
-
+def get_secret_or_env(key: str) -> str:
     try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-        if isinstance(parsed, list):
-            return {"summary": "", "elements": parsed}
-    except json.JSONDecodeError:
+        if key in st.secrets and str(st.secrets[key]).strip():
+            return str(st.secrets[key]).strip()
+    except Exception:
         pass
-
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        try:
-            parsed = json.loads(text[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-
-    return {"summary": text, "elements": []}
+    return os.environ.get(key, "").strip()
 
 
-def crop_element_thumbnail(
-    source_image_path: str,
-    box_2d: list[int] | None,
-    pad_ratio: float = 0.08,
-) -> Image.Image | None:
-    """[ymin, xmin, ymax, xmax] (0~1000 정규화 좌표) 기준으로 디테일 크롭 이미지 반환"""
-    path = Path(source_image_path)
-    if not path.exists():
-        return None
-
-    with Image.open(path) as im:
-        rgb = im.convert("RGB")
-        w, h = rgb.size
-
-        if not box_2d or len(box_2d) != 4:
-            return rgb.copy()
-
-        ymin, xmin, ymax, xmax = box_2d
-        if max(abs(v) for v in box_2d) <= 1.0:
-            ymin, xmin, ymax, xmax = (
-                int(ymin * 1000),
-                int(xmin * 1000),
-                int(ymax * 1000),
-                int(xmax * 1000),
-            )
-
-        ymin = max(0, min(1000, int(ymin)))
-        xmin = max(0, min(1000, int(xmin)))
-        ymax = max(0, min(1000, int(ymax)))
-        xmax = max(0, min(1000, int(xmax)))
-
-        if xmax <= xmin or ymax <= ymin:
-            return rgb.copy()
-
-        box_w = xmax - xmin
-        box_h = ymax - ymin
-        px = int(box_w * pad_ratio)
-        py = int(box_h * pad_ratio)
-
-        left = max(0, int((max(0, xmin - px) / 1000.0) * w))
-        top = max(0, int((max(0, ymin - py) / 1000.0) * h))
-        right = min(w, int((min(1000, xmax + px) / 1000.0) * w))
-        bottom = min(h, int((min(1000, ymax + py) / 1000.0) * h))
-
-        if right <= left or bottom <= top:
-            return rgb.copy()
-
-        return rgb.crop((left, top, right, bottom))
+def resolve_api_key() -> str:
+    session_key = st.session_state.get("user_api_key", "").strip()
+    if session_key:
+        return session_key
+    secret_key = get_secret_or_env("GEMINI_API_KEY")
+    if secret_key:
+        return secret_key
+    return _default_get_api_key()
 
 
-def analyze_product_artwork_items(
-    image_paths: list[str],
-    api_key: str,
-    product_name: str = "Product",
-    vision_model_id: str = "gemini-3.5-flash-lite",
-) -> dict[str, Any]:
-    """
-    제품/CAD 이미지에서 로고, 엠블럼, 패턴/무늬, 숫자, 텍스트, 스트라이프/패치 등
-    개별 그래픽·디테일 요소를 하나씩 분리 추출하고 위치(바운딩 박스)를 반환합니다.
-    """
-    client = genai.Client(api_key=api_key)
+def check_access_gate() -> None:
+    required_code = get_secret_or_env("APP_ACCESS_CODE")
+    if not required_code:
+        return
+    if st.session_state.get("access_granted", False):
+        return
 
-    valid_paths: list[str] = []
-    contents: list[Any] = []
-    for idx, p in enumerate(image_paths):
-        if p and Path(p).exists():
-            valid_paths.append(p)
-            contents.append(f"[Image {idx}: {Path(p).name}]")
-            with Image.open(p) as im:
-                contents.append(im.copy())
+    st.title("Umbro Campaign Studio")
+    st.info("팀/승인된 사용자 전용 워크스페이스입니다. 접근 코드를 입력해 주세요.")
+    with st.form("access_gate_form"):
+        entered_code = st.text_input("접근 코드", type="password")
+        submitted = st.form_submit_button("입장하기", type="primary")
+        if submitted:
+            if entered_code == required_code:
+                st.session_state.access_granted = True
+                st.rerun()
+            else:
+                st.error("접근 코드가 일치하지 않습니다.")
+    st.stop()
 
-    instruction = f"""
-You are a technical apparel and footwear art director analyzing product/CAD images for "{product_name}".
-Carefully inspect every provided image and extract EACH individual graphic or product detail element separately so nothing is merged or missed.
 
-Identify individual items across these categories:
-- logo (brand wordmarks, diamond/icon marks, embossed/debossed sole or insole logos)
-- emblem (crests, badges, team/club emblems)
-- pattern (all-over graphics, quilted stitching patterns, jacquard/geometric/diamond/camo/stripe patterns, subtle tone-on-tone textures)
-- number (jersey numbers, pant numbers, numerical badges)
-- text (slogans, quotes, labels, callouts, alphanumeric codes)
-- detail (collar/cuff trim, plush faux-fur lining, suede/nylon panels, laces/eyelets/straps, chunky lugged outsoles, woven labels, stitching details)
+check_access_gate()
 
-Pay EXTRA attention to:
-1. Small logos, subtle tone-on-tone embossings, and material contrasts (e.g., quilted nylon vs. faux fur, suede vs. rubber sole).
-2. Exact placement on the product (e.g., front chest center, lateral midsole, insole heel patch, upper cuff, vamp stitching).
-3. Accurate image_index (0-based index corresponding to [Image k]) and bounding box [ymin, xmin, ymax, xmax] on a 0 to 1000 scale tightly enclosing that specific element.
+if "session_id" not in st.session_state:
+    st.session_state.session_id = uuid.uuid4().hex[:8]
+if "history" not in st.session_state:
+    st.session_state.history = []
+if "product_notes_input" not in st.session_state:
+    st.session_state.product_notes_input = ""
+if "analyzed_product_thumbs" not in st.session_state:
+    st.session_state.analyzed_product_thumbs = []
+if "extracted_elements" not in st.session_state:
+    st.session_state.extracted_elements = []
+if "user_api_key" not in st.session_state:
+    st.session_state.user_api_key = ""
 
-Return STRICT JSON only (no markdown outside JSON, no commentary):
-{{
-  "summary": "Brief 1-2 line overview of base colors, materials, fabric/tone-on-tone mood, and product structure.",
-  "elements": [
-    {{
-      "category": "logo|emblem|pattern|number|text|detail",
-      "name": "Short clear label in Korean/English",
-      "content": "Exact text/number/symbol or visual/material motif description",
-      "location": "Exact product/image placement",
-      "color_and_tone": "Exact colors and whether tone-on-tone / tonal / contrasting",
-      "image_index": 0,
-      "box_2d": [ymin, xmin, ymax, xmax]
-    }}
-  ]
-}}
-""".strip()
+st.title("Umbro Campaign Studio")
+st.caption("다중 레퍼런스와 개별 아트웍·디테일 추출을 결합해 실사 캠페인 화보 및 제품 일러스트를 생성합니다.")
 
-    contents.append(instruction)
+with st.sidebar:
+    st.header("1. 작업 모드 및 엔진")
 
-    response = client.models.generate_content(
-        model=vision_model_id,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
+    work_mode_label = st.radio(
+        "작업 목적 선택",
+        options=["실사 캠페인 화보", "아트웍·일러스트 변환"],
+        index=0,
+        help="실사 화보는 모델·제품·배경·포즈를 합성한 사진 결과를, 일러스트 변환은 화풍 레퍼런스의 회화 기법을 제품에 입힌 아트워크를 생성합니다.",
+    )
+    work_mode = "illustration" if work_mode_label == "아트웍·일러스트 변환" else "editorial"
+
+    default_preset_idx = 2 if work_mode == "illustration" else 1
+    selected_preset = st.selectbox(
+        "이미지 생성 엔진",
+        options=list(IMAGE_MODEL_PRESETS.keys()),
+        index=default_preset_idx,
+        help="고정밀 화보는 Pro, 균형 잡힌 합성은 Nano Banana 2.1, 일러스트·화풍 변환은 3.1 Flash, 빠른 시안은 Lite를 권장합니다.",
+    )
+
+    if IMAGE_MODEL_PRESETS[selected_preset] == "custom":
+        model_id = st.text_input("커스텀 이미지 모델 ID", value="gemini-nano-banana-2.1").strip()
+    else:
+        model_id = IMAGE_MODEL_PRESETS[selected_preset]
+        st.caption(f"적용 모델 ID: `{model_id}`")
+
+    vision_model_id = st.text_input("아트웍 분석 모델 ID", value="gemini-3.5-flash-lite")
+    aspect_ratio = st.selectbox("비율", options=["4:5", "1:1", "3:4", "16:9", "9:16"], index=0)
+    num_images = st.slider("한 번에 생성할 장수", min_value=1, max_value=6, value=2)
+
+    st.divider()
+    st.header("2. 접속 및 경로 설정")
+    st.caption(f"세션 ID: `{st.session_state.session_id}`")
+
+    has_server_key = bool(get_secret_or_env("GEMINI_API_KEY"))
+    if has_server_key:
+        st.success("서버 Secrets API 키 연결됨")
+    else:
+        st.session_state.user_api_key = st.text_input(
+            "Gemini API Key",
+            value=st.session_state.user_api_key,
+            type="password",
+            help="입력한 키는 현재 세션 메모리에만 유지되며 저장되지 않습니다.",
+        )
+
+    asset_root_str = st.text_input(
+        "레퍼런스 기준 폴더 경로",
+        value="./reference",
+        help="클라우드/로컬 상대경로 기준입니다.",
+    )
+    output_dir_str = st.text_input(
+        "결과물 저장 폴더 경로",
+        value="./outputs",
+        help="생성된 결과물이 저장되는 폴더입니다.",
+    )
+
+asset_root = Path(asset_root_str.strip() or "./reference")
+models_dir = asset_root / "models"
+products_dir = asset_root / "products"
+bg_dir = asset_root / "backgrounds"
+poses_dir = asset_root / "poses"
+outputs_dir = Path(output_dir_str.strip() or "./outputs")
+session_upload_root = outputs_dir / "_uploads" / st.session_state.session_id
+
+for d in [models_dir, products_dir, bg_dir, poses_dir, outputs_dir, session_upload_root]:
+    d.mkdir(parents=True, exist_ok=True)
+
+
+def list_all_images(folder: Path) -> list[Path]:
+    if not folder.exists():
+        return []
+    return sorted(
+        [p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
+        key=lambda p: str(p).lower(),
+    )
+
+
+def format_rel(path: Path, base: Path) -> str:
+    try:
+        return str(path.relative_to(base))
+    except ValueError:
+        return path.name
+
+
+def save_uploaded_files(uploaded_list, category_name: str) -> list[Path]:
+    if not uploaded_list:
+        return []
+    saved_paths: list[Path] = []
+    cat_dir = session_upload_root / category_name
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    for uf in uploaded_list:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(uf.name).name) or "upload.png"
+        dest = cat_dir / f"{st.session_state.session_id}_{safe_name}"
+        dest.write_bytes(uf.getbuffer())
+        saved_paths.append(dest)
+    return saved_paths
+
+
+def combine_sources(folder_selected: list[Path], uploaded_files, category_name: str) -> list[Path]:
+    combined: list[Path] = list(folder_selected)
+    seen = {str(p.resolve()) if p.exists() else str(p) for p in combined}
+    for up_path in save_uploaded_files(uploaded_files, category_name):
+        key = str(up_path.resolve()) if up_path.exists() else str(up_path)
+        if key not in seen:
+            seen.add(key)
+            combined.append(up_path)
+    return combined
+
+
+model_files = list_all_images(models_dir)
+product_files = list_all_images(products_dir)
+bg_files = list_all_images(bg_dir)
+pose_files = list_all_images(poses_dir)
+
+is_illus = work_mode == "illustration"
+if is_illus:
+    st.info("🎨 **아트웍·일러스트 변환 모드** 활성화됨 — 모델 없이 제품만 단독으로 일러스트화할 수 있으며, 3번(화풍/매체)과 4번(구도/각도) 레퍼런스를 기준으로 제품 디테일을 보존해 렌더링합니다.")
+
+col1, col2 = st.columns(2)
+
+with col1:
+    model_header = (
+        "1. 모델 레퍼런스 (일러스트 변환 시 선택사항)"
+        if is_illus
+        else "1. 모델 레퍼런스 (선택 + 업로드)"
+    )
+    st.subheader(model_header)
+    selected_models_folder = st.multiselect(
+        "폴더 내 모델 레퍼런스 선택",
+        options=model_files,
+        format_func=lambda p: format_rel(p, models_dir),
+    )
+    uploaded_models = st.file_uploader(
+        "모델 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="upload_models",
+    )
+    selected_models = combine_sources(selected_models_folder, uploaded_models, "models")
+    if selected_models:
+        st.image([str(p) for p in selected_models], width=110)
+    model_notes = st.text_area(
+        "모델 특징/분위기 메모 (제품 단독 일러스트일 경우 비워두세요)",
+        height=90,
+        placeholder="예: 20대 후반 남성, 슬림 애슬레틱 체형, 차분한 무표정, 자연스러운 시선",
+    )
+
+    bg_header = (
+        "3. 화풍·매체 스타일 레퍼런스 (수채화·유화·파스텔 등)"
+        if is_illus
+        else "3. 배경 컨셉 레퍼런스 (선택 + 업로드)"
+    )
+    st.subheader(bg_header)
+    selected_bgs_folder = st.multiselect(
+        "폴더 내 배경/화풍 레퍼런스 선택",
+        options=bg_files,
+        format_func=lambda p: format_rel(p, bg_dir),
+    )
+    uploaded_bgs = st.file_uploader(
+        "배경/화풍 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="upload_bgs",
+    )
+    selected_bgs = combine_sources(selected_bgs_folder, uploaded_bgs, "backgrounds")
+    if selected_bgs:
+        st.image([str(p) for p in selected_bgs], width=130)
+    bg_notes = st.text_area(
+        "화풍/매체 또는 배경/조명 메모",
+        height=90,
+        placeholder=(
+            "예: 수채화 번짐 기법과 거친 수채화지 질감, 여백을 살린 핸드페인팅 터치"
+            if is_illus
+            else "예: 해 질 녘 도심 콘크리트 공간, 낮은 자연광과 긴 그림자, 필름 톤"
         ),
     )
 
-    parsed = _extract_json_payload(response.text or "")
-    raw_elements = parsed.get("elements")
-    normalized_elements: list[dict[str, Any]] = []
+with col2:
+    st.subheader("2. 제품 레퍼런스 (선택/업로드 + 개별 아트웍 추출)")
+    selected_products_folder = st.multiselect(
+        "폴더 내 제품 2D CAD·실사·디테일 컷 선택",
+        options=product_files,
+        format_func=lambda p: format_rel(p, products_dir),
+    )
+    uploaded_products = st.file_uploader(
+        "제품 CAD·실사·디테일 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="upload_products",
+    )
+    selected_products = combine_sources(selected_products_folder, uploaded_products, "products")
+    if selected_products:
+        st.image([str(p) for p in selected_products], width=120)
 
-    if isinstance(raw_elements, list):
-        for i, item in enumerate(raw_elements):
-            if not isinstance(item, dict):
-                continue
-            try:
-                img_idx = int(item.get("image_index", 0))
-            except (TypeError, ValueError):
-                img_idx = 0
-            if img_idx < 0 or img_idx >= len(valid_paths):
-                img_idx = 0
+    has_real_photo = st.checkbox("실사 또는 디테일 컷 포함", value=True)
 
-            box = item.get("box_2d")
-            clean_box: list[int] | None = None
-            if isinstance(box, (list, tuple)) and len(box) == 4:
+    if st.button("선택한 제품 이미지에서 개별 아트웍·디테일 추출"):
+        if not selected_products:
+            st.warning("먼저 제품 이미지를 1장 이상 선택하거나 업로드해 주세요.")
+        else:
+            with st.spinner("로고, 엠블럼, 패턴/무늬, 숫자, 텍스트, 패치/디테일을 개별로 선별 중입니다..."):
                 try:
-                    clean_box = [int(round(float(v))) for v in box]
-                except (TypeError, ValueError):
-                    clean_box = None
+                    api_key = resolve_api_key()
+                    img_paths = [str(p) for p in selected_products]
+                    analysis = analyze_product_artwork_items(
+                        image_paths=img_paths,
+                        api_key=api_key,
+                        product_name=", ".join(p.stem for p in selected_products),
+                        vision_model_id=vision_model_id,
+                    )
+                    st.session_state.extracted_elements = analysis.get("elements", [])
+                    st.session_state.analyzed_product_thumbs = img_paths
+                    if analysis.get("summary") and not st.session_state.product_notes_input.strip():
+                        st.session_state.product_notes_input = analysis["summary"]
+                    st.success(
+                        f"개별 아트웍·디테일 {len(st.session_state.extracted_elements)}개 추출 완료! "
+                        "아래 크롭 썸네일로 개별 항목을 확인해 주세요."
+                    )
+                except Exception as e:
+                    st.error(f"아트웍 분석 오류: {e}")
 
-            cat = str(item.get("category", "detail")).strip().lower()
-            if cat not in {"logo", "emblem", "pattern", "number", "text", "detail"}:
-                cat = "detail"
+    if st.session_state.extracted_elements:
+        with st.container(border=True):
+            st.markdown("**추출된 개별 아트웍·디테일 항목 검수 (크롭 썸네일)**")
 
-            normalized_elements.append(
-                {
-                    "id": f"elem_{i}_{img_idx}",
-                    "category": cat,
-                    "name": str(item.get("name", f"디테일 {i + 1}")).strip(),
-                    "content": str(item.get("content", "")).strip(),
-                    "location": str(item.get("location", "")).strip(),
-                    "color_and_tone": str(item.get("color_and_tone", "")).strip(),
-                    "image_index": img_idx,
-                    "image_path": valid_paths[img_idx] if valid_paths else "",
-                    "box_2d": clean_box,
-                    "enabled": True,
-                }
+            ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2, 1, 1])
+            with ctrl_col1:
+                filter_cat = st.selectbox(
+                    "유형 필터",
+                    options=list(CATEGORY_LABELS.keys()),
+                    format_func=lambda k: CATEGORY_LABELS[k],
+                    key="element_category_filter",
+                )
+            with ctrl_col2:
+                if st.button("전체 선택"):
+                    for el in st.session_state.extracted_elements:
+                        el["enabled"] = True
+                    st.rerun()
+            with ctrl_col3:
+                if st.button("전체 해제"):
+                    for el in st.session_state.extracted_elements:
+                        el["enabled"] = False
+                    st.rerun()
+
+            filtered_items = [
+                el
+                for el in st.session_state.extracted_elements
+                if filter_cat == "all" or el.get("category") == filter_cat
+            ]
+
+            if not filtered_items:
+                st.caption("선택한 유형에 해당하는 항목이 없습니다.")
+            else:
+                card_cols = st.columns(2)
+                for idx, el in enumerate(filtered_items):
+                    with card_cols[idx % 2]:
+                        with st.container(border=True):
+                            crop_img = crop_element_thumbnail(
+                                source_image_path=el.get("image_path", ""),
+                                box_2d=el.get("box_2d"),
+                            )
+                            if crop_img is not None:
+                                st.image(crop_img, use_container_width=True)
+
+                            cat_kr = CATEGORY_LABELS.get(el.get("category", "detail"), "디테일")
+                            checked = st.checkbox(
+                                f"[{cat_kr}] {el.get('name', '항목')}",
+                                value=bool(el.get("enabled", True)),
+                                key=f"chk_{el.get('id', idx)}",
+                            )
+                            el["enabled"] = checked
+
+                            if el.get("content"):
+                                st.caption(f"내용/무늬: {el['content']}")
+                            if el.get("location"):
+                                st.caption(f"위치: {el['location']}")
+                            if el.get("color_and_tone"):
+                                st.caption(f"컬러/톤: {el['color_and_tone']}")
+
+                            edited_content = st.text_input(
+                                "내용/위치 보완",
+                                value=el.get("content", ""),
+                                key=f"txt_{el.get('id', idx)}",
+                            )
+                            el["content"] = edited_content
+
+    elif st.session_state.analyzed_product_thumbs:
+        with st.container(border=True):
+            st.caption("원본 제품 레퍼런스 썸네일")
+            thumb_cols = st.columns(min(len(st.session_state.analyzed_product_thumbs), 4))
+            for idx, thumb_path in enumerate(st.session_state.analyzed_product_thumbs):
+                with thumb_cols[idx % len(thumb_cols)]:
+                    st.image(
+                        thumb_path,
+                        caption=Path(thumb_path).name,
+                        use_container_width=True,
+                    )
+
+    product_notes = st.text_area(
+        "추가 제품/원단/디테일 보존 메모",
+        key="product_notes_input",
+        height=110,
+        placeholder="원단 감촉, 퀼팅/퍼/스웨이드 디테일, 톤온톤 로고 보존 지시사항을 적어주세요.",
+    )
+
+    pose_header = (
+        "4. 구도·각도·배치 레퍼런스 (신발 배치/앵글 기준)"
+        if is_illus
+        else "4. 포즈 레퍼런스 (선택 + 업로드)"
+    )
+    st.subheader(pose_header)
+    selected_poses_folder = st.multiselect(
+        "폴더 내 포즈/구도 레퍼런스 선택",
+        options=pose_files,
+        format_func=lambda p: format_rel(p, poses_dir),
+    )
+    uploaded_poses = st.file_uploader(
+        "포즈/구도 이미지 파일 업로드 (드래그 앤 드롭 가능)",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="upload_poses",
+    )
+    selected_poses = combine_sources(selected_poses_folder, uploaded_poses, "poses")
+    if selected_poses:
+        st.image([str(p) for p in selected_poses], width=110)
+    pose_notes = st.text_area(
+        "구도/각도 또는 포즈/프레이밍 메모",
+        height=80,
+        placeholder=(
+            "예: 레퍼런스 이미지와 동일한 3/4 측면 신발 배치, 각도, 비율 및 구도를 그대로 유지"
+            if is_illus
+            else "예: 한쪽 발을 살짝 내디딘 자연스러운 스탠딩, 카메라를 응시하거나 살짝 비껴본 구도"
+        ),
+    )
+
+st.divider()
+
+btn_label = (
+    f"일러스트 아트워크 {num_images}장 생성"
+    if is_illus
+    else f"캠페인 화보 {num_images}장 생성"
+)
+
+if st.button(btn_label, type="primary"):
+    all_imgs = [str(p) for p in (selected_models + selected_products + selected_bgs + selected_poses)]
+    if not all_imgs:
+        st.warning("최소 1장 이상의 레퍼런스 이미지를 선택하거나 업로드해 주세요.")
+    else:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        uniq = uuid.uuid4().hex[:6]
+        base_prefix = "_".join([
+            selected_models[0].stem if selected_models else ("illus" if is_illus else "model"),
+            selected_products[0].stem if selected_products else "sku",
+        ])
+        label_prefix = f"{ts}_{st.session_state.session_id}_{uniq}_{base_prefix}"
+
+        progress_bar = st.progress(0)
+        status_box = st.empty()
+        generated_batch = []
+
+        for idx in range(1, num_images + 1):
+            status_box.info(f"{num_images}장 중 {idx}번째 컷 생성 중... (엔진: {model_id})")
+            prompt = build_campaign_prompt(
+                model_names=[p.stem for p in selected_models],
+                model_notes=model_notes,
+                model_img_count=len(selected_models),
+                product_names=[p.stem for p in selected_products],
+                product_notes=product_notes,
+                product_img_count=len(selected_products),
+                has_real_photo=has_real_photo,
+                bg_names=[p.stem for p in selected_bgs],
+                bg_notes=bg_notes,
+                bg_img_count=len(selected_bgs),
+                pose_names=[p.stem for p in selected_poses],
+                pose_notes=pose_notes,
+                pose_img_count=len(selected_poses),
+                aspect_ratio=aspect_ratio,
+                variation_index=idx,
+                total_variations=num_images,
+                extracted_elements=st.session_state.extracted_elements,
+                work_mode=work_mode,
             )
+            try:
+                api_key = resolve_api_key()
+                saved_path = generate_campaign_image(
+                    prompt=prompt,
+                    image_paths=all_imgs,
+                    output_dir=str(outputs_dir),
+                    model_id=model_id,
+                    aspect_ratio=aspect_ratio,
+                    label_prefix=label_prefix,
+                    index=idx,
+                    api_key=api_key,
+                )
+                generated_batch.append(saved_path)
+                st.session_state.history.insert(0, saved_path)
+            except TypeError:
+                if api_key:
+                    os.environ["GEMINI_API_KEY"] = api_key
+                saved_path = generate_campaign_image(
+                    prompt=prompt,
+                    image_paths=all_imgs,
+                    output_dir=str(outputs_dir),
+                    model_id=model_id,
+                    aspect_ratio=aspect_ratio,
+                    label_prefix=label_prefix,
+                    index=idx,
+                )
+                generated_batch.append(saved_path)
+                st.session_state.history.insert(0, saved_path)
+            except Exception as e:
+                st.error(f"{idx}번째 컷 생성 중 오류: {e}")
 
-    return {
-        "summary": str(parsed.get("summary", "")).strip(),
-        "elements": normalized_elements,
-        "valid_paths": valid_paths,
-    }
+            progress_bar.progress(idx / num_images)
 
+        status_box.success(f"총 {len(generated_batch)}장 생성 완료! 저장 위치: {outputs_dir}")
+        if generated_batch:
+            st.subheader("이번 배치 생성 결과")
+            cols = st.columns(min(len(generated_batch), 3))
+            for i, img_path in enumerate(generated_batch):
+                with cols[i % len(cols)]:
+                    p_obj = Path(img_path)
+                    st.image(img_path, caption=p_obj.name, use_container_width=True)
+                    if p_obj.exists():
+                        st.download_button(
+                            label="다운로드",
+                            data=p_obj.read_bytes(),
+                            file_name=p_obj.name,
+                            mime="image/png",
+                            key=f"dl_{st.session_state.session_id}_{uniq}_{i}_{p_obj.name}",
+                        )
 
-def analyze_product_artwork(
-    image_paths: list[str],
-    api_key: str,
-    product_name: str = "Product",
-    vision_model_id: str = "gemini-3.5-flash-lite",
-) -> str:
-    """하위 호환용 텍스트 요약 함수"""
-    result = analyze_product_artwork_items(
-        image_paths=image_paths,
-        api_key=api_key,
-        product_name=product_name,
-        vision_model_id=vision_model_id,
-    )
-    lines: list[str] = []
-    if result.get("summary"):
-        lines.append(f"- Overview: {result['summary']}")
-    for el in result.get("elements", []):
-        lines.append(
-            f"- [{el['category'].upper()}] {el['name']} | content: {el['content']} "
-            f"| location: {el['location']} | color/tone: {el['color_and_tone']}"
-        )
-    return "\n".join(lines)
-
-
-def format_selected_elements_for_prompt(elements: list[dict[str, Any]]) -> str:
-    """사용자가 선택한 개별 아트웍/디테일 항목들을 프롬프트용 명세로 변환"""
-    active = [e for e in elements if e.get("enabled", True)]
-    if not active:
-        return ""
-    lines = ["Individually verified graphic & product detail items (preserve every single item accurately):"]
-    for idx, item in enumerate(active, start=1):
-        lines.append(
-            f"  {idx}. [{item.get('category', 'detail').upper()}] {item.get('name', 'Item')} "
-            f"— content/motif: {item.get('content', 'N/A')} | "
-            f"placement: {item.get('location', 'As shown in reference')} | "
-            f"color/tone: {item.get('color_and_tone', 'Faithful to reference')}"
-        )
-    return "\n".join(lines)
-
-
-def build_campaign_prompt(
-    model_names: list[str],
-    model_notes: str,
-    model_img_count: int,
-    product_names: list[str],
-    product_notes: str,
-    product_img_count: int,
-    has_real_photo: bool,
-    bg_names: list[str],
-    bg_notes: str,
-    bg_img_count: int,
-    pose_names: list[str],
-    pose_notes: str,
-    pose_img_count: int,
-    aspect_ratio: str = "4:5",
-    variation_index: int = 1,
-    total_variations: int = 1,
-    extracted_elements: list[dict[str, Any]] | None = None,
-    work_mode: str = "editorial",
-) -> str:
-    elements_block = format_selected_elements_for_prompt(extracted_elements or [])
-    combined_product_detail = "\n".join(
-        part for part in [elements_block, product_notes.strip()] if part
-    )
-
-    # 모드 1: 아트웍·일러스트 변환 전용 프롬프트
-    if work_mode == "illustration":
-        model_section = (
-            f"1. Optional Character/Model references ({model_img_count} image(s) - {', '.join(model_names) if model_names else 'Model'}):\n"
-            f"   Render the character/model in the exact same hand-crafted illustration technique as the style reference.\n"
-            f"   Character notes: {model_notes or 'Match the artistic medium consistently.'}\n"
-            if (model_img_count > 0 or model_notes.strip())
-            else "1. Subject Mode: Standalone product illustration (no human model; focus exclusively on the target product).\n"
-        )
-
-        pose_section = (
-            f"4. Composition, Angle & Positioning references ({pose_img_count} image(s) - {', '.join(pose_names) if pose_names else 'Composition'}):\n"
-            f"   Keep the exact object angle, pair arrangement, orientation, scale, and framing composition shown in these references, replacing only the reference item itself with the target product.\n"
-            f"   Composition notes: {pose_notes or 'Strictly match the reference angle, tilt, and scale.'}"
-            if (pose_img_count > 0 or pose_notes.strip())
-            else "4. Composition & framing: Balanced, faithful product framing matching the style reference."
-        )
-
-        variation_rule = (
-            f"This is variation {variation_index} of {total_variations} in a batch: introduce subtle, organic brushwork or pigment variations while keeping the exact product design, angle, and composition locked."
-            if total_variations > 1
-            else "Deliver a cohesive, gallery-grade single product illustration."
-        )
-
-        return f"""
-CRITICAL DIRECTIVE - ARTISTIC ILLUSTRATION RENDERING (NOT A PHOTOGRAPH):
-Recreate the target product from the Product references using the exact visual style, artistic medium, illustration technique, brushstroke texture, pigment behavior, and rendering method shown in the Visual Style references.
-Target aspect ratio: {aspect_ratio}.
-
-Reference roles and priority:
-{model_section}2. Target Product references ({product_img_count} image(s) - {', '.join(product_names) if product_names else 'Product'}):
-   Preserve 100% of the original product's structural and graphic design without modifying, simplifying, or redesigning any detail.
-   Accurately reproduce all original features: exact silhouette, proportions, panel seams, stitching lines, materials (quilted fabric, faux fur, suede, leather, rubber lugged sole), laces/eyelets/straps, UMBRO diamond logos/wordmarks, and exact color placement.
-   Product & artwork details:
-   {combined_product_detail or "Keep all logos, emblems, patterns, materials, and colorways 100% faithful to the product references."}
-3. Visual Style & Medium references ({bg_img_count} image(s) - {', '.join(bg_names) if bg_names else 'Style'}):
-   Apply the exact illustration technique (e.g., watercolor wash, thick oil/acrylic impasto, oil pastel grain, hand-drawn ink highlights) and paper/canvas surface texture from these references to the target product.
-   Style & medium notes: {bg_notes or "Faithful hand-painted/illustrated rendering matching the reference medium and paper backdrop."}
-{pose_section}
-
-Strict illustration & fidelity rules:
-- {variation_rule}
-- The final result must look as if the target product was originally illustrated in the exact artistic style and composition of the style/composition references.
-- Do not create a new product design, do not add or remove design elements, and do not revert to photographic realism.
-- No text overlays, watermarks, or extra objects.
-""".strip()
-
-    # 모드 2: 기본 실사 캠페인 화보 프롬프트
-    product_ref_rule = (
-        "Use 2D CAD references for exact cutlines, panel seams, and placement geometry, "
-        "and use real product/detail photos for fabric texture, drape, lighting response, and accurate artwork/patches."
-        if has_real_photo
-        else "Use 2D CAD references for exact cutlines, panel seams, and artwork placement geometry, "
-        "and render realistic sportswear/streetwear fabric grain, natural folds, and 3D volume."
-    )
-
-    pose_section = (
-        f"4. Pose references ({pose_img_count} image(s) - {', '.join(pose_names) if pose_names else 'Selected'}): "
-        f"Adopt the body stance, posture, movement, and camera framing from the pose references. "
-        f"Additional pose notes: {pose_notes or 'Natural editorial stance matching the mood.'}"
-        if pose_img_count > 0 or pose_notes.strip()
-        else f"4. Pose & framing: {pose_notes or 'Natural, confident editorial posture that fits the campaign mood.'}"
-    )
-
-    variation_rule = (
-        f"This is variation {variation_index} of {total_variations} in a batch: introduce subtle, natural differences in micro-pose, head angle, or framing while keeping identity, outfit details, and campaign mood consistent."
-        if total_variations > 1
-        else "Deliver a cohesive, high-craft single campaign frame."
-    )
-
-    return f"""
-Create a moody, editorial sportswear and streetwear campaign photograph.
-Target aspect ratio: {aspect_ratio}.
-
-Reference roles (multiple images per category may be provided; synthesize them consistently):
-1. Model references ({model_img_count} image(s) - {', '.join(model_names) if model_names else 'Model'}):
-   Maintain consistent facial identity, hair, build, and skin tone across all model reference images.
-   Model notes: {model_notes or "Natural editorial expression and presence."}
-2. Product references ({product_img_count} image(s) - {', '.join(product_names) if product_names else 'Product'}):
-   {product_ref_rule}
-   CRITICAL DETAIL & TONE-ON-TONE RULE: Preserve every individual logo, emblem, all-over pattern/motif, number, text/slogan, trim, patch, and tone-on-tone detail clearly. Do not merge or erase subtle tone-on-tone patterns or small marks into adjacent fabric.
-   Product & artwork details:
-   {combined_product_detail or "Keep all logos, emblems, patterns, numbers, texts, patches, trims, and colorways faithful to the references."}
-3. Background & mood references ({bg_img_count} image(s) - {', '.join(bg_names) if bg_names else 'Background'}):
-   Synthesize the location atmosphere, lighting direction, shadows, depth, and color grading from the background references.
-   Background & lighting notes: {bg_notes or "Moody, cinematic campaign lighting with natural depth."}
-{pose_section}
-
-Batch & quality rules:
-- {variation_rule}
-- Integrate the garment/footwear naturally onto the model with realistic fabric folds, shadows, and tension.
-- Do not invent random graphics or distort brand marks, numbers, text, or patches.
-- No text overlays, watermarks, or artificial studio cutouts.
-""".strip()
+st.divider()
+st.subheader("이번 세션 생성 히스토리")
+session_outputs = [Path(p) for p in st.session_state.history if Path(p).exists()]
+if session_outputs:
+    hist_cols = st.columns(4)
+    for i, out_file in enumerate(session_outputs[:16]):
+        with hist_cols[i % 4]:
+            st.image(str(out_file), caption=out_file.name, use_container_width=True)
+            st.download_button(
+                label="저장",
+                data=out_file.read_bytes(),
+                file_name=out_file.name,
+                mime="image/png",
+                key=f"hist_dl_{st.session_state.session_id}_{i}_{out_file.name}",
+            )
+else:
+    st.caption("아직 이번 세션에서 생성된 이미지가 없습니다.")
