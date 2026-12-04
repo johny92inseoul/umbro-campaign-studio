@@ -1205,166 +1205,93 @@ btn_label = (
 
 
 if st.button(btn_label, type="primary"):
-
-    all_imgs = [str(p) for p in (selected_models + selected_products + selected_bgs + selected_poses)]
+    labeled_imgs: list[tuple[str, str]] = (
+        [("MODEL (Subject Identity Only - Replace Outfit)", str(p)) for p in selected_models]
+        + [("TARGET PRODUCT (Must Be Worn / Rendered)", str(p)) for p in selected_products]
+        + [("VISUAL STYLE / BACKGROUND & MOOD", str(p)) for p in selected_bgs]
+        + [("POSE & FRAMING REFERENCE (Ignore Original Outfit)", str(p)) for p in selected_poses]
+    )
+    all_imgs = [p for _, p in labeled_imgs]
 
     if not all_imgs:
-
         st.warning("최소 1장 이상의 레퍼런스 이미지를 선택하거나 업로드해 주세요.")
-
     else:
-
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-
         uniq = uuid.uuid4().hex[:6]
-
         base_prefix = "_".join([
-
             selected_models[0].stem if selected_models else ("illus" if is_illus else "model"),
-
             selected_products[0].stem if selected_products else "sku",
-
         ])
-
         label_prefix = f"{ts}_{st.session_state.session_id}_{uniq}_{base_prefix}"
 
-
-
         progress_bar = st.progress(0)
-
         status_box = st.empty()
-
         generated_batch = []
 
-
-
         for idx in range(1, num_images + 1):
-
             status_box.info(f"{num_images}장 중 {idx}번째 컷 생성 중... (엔진: {model_id})")
-
             if st.session_state.prompt_manually_edited and st.session_state.prompt_editor_text.strip():
-
                 prompt = st.session_state.prompt_editor_text.strip()
-
                 if num_images > 1:
-
                     var_note = (
-
-                        f"\n\n[배치 변주 {idx}/{num_images}: 위 모든 지시사항과 디자인 디테일을 엄격히 유지하면서 자연스러운 미세 변주만 적용하세요.]"
-
+                        f"\n\n[배치 변주 {idx}/{num_images}: 입력 이미지를 그대로 복사하지 말고, 모델이 대상 제품을 반드시 착용한 상태에서 카메라 각도·자세에 자연스러운 변화를 주세요.]"
                         if prompt_lang == "ko"
-
-                        else f"\n\n[Batch Variation {idx} of {num_images}: introduce subtle natural variation while strictly preserving all instructions above.]"
-
+                        else f"\n\n[Batch Variation {idx} of {num_images}: Never copy-paste input images verbatim. Ensure the model is wearing the TARGET PRODUCT with subtle natural variation in angle and posture.]"
                     )
-
                     prompt += var_note
-
             else:
-
                 prompt = build_campaign_prompt(
-
                     model_names=[p.stem for p in selected_models],
-
                     model_notes=model_notes,
-
                     model_img_count=len(selected_models),
-
                     product_names=[p.stem for p in selected_products],
-
                     product_notes=product_notes,
-
                     product_img_count=len(selected_products),
-
                     has_real_photo=has_real_photo,
-
                     bg_names=[p.stem for p in selected_bgs],
-
                     bg_notes=bg_notes,
-
                     bg_img_count=len(selected_bgs),
-
                     pose_names=[p.stem for p in selected_poses],
-
                     pose_notes=pose_notes,
-
                     pose_img_count=len(selected_poses),
-
                     aspect_ratio=aspect_ratio,
-
                     variation_index=idx,
-
                     total_variations=num_images,
-
                     extracted_elements=st.session_state.extracted_elements,
-
                     work_mode=work_mode,
-
                     prompt_lang=prompt_lang,
-
                 )
-
             try:
-
                 api_key = resolve_api_key()
-
                 saved_path = generate_campaign_image(
-
                     prompt=prompt,
-
                     image_paths=all_imgs,
-
                     output_dir=str(outputs_dir),
-
                     model_id=model_id,
-
                     aspect_ratio=aspect_ratio,
-
                     label_prefix=label_prefix,
-
                     index=idx,
-
                     api_key=api_key,
-
+                    labeled_images=labeled_imgs,
                 )
-
                 generated_batch.append(saved_path)
-
                 st.session_state.history.insert(0, saved_path)
-
             except TypeError:
-
                 if api_key:
-
                     os.environ["GEMINI_API_KEY"] = api_key
-
                 saved_path = generate_campaign_image(
-
                     prompt=prompt,
-
                     image_paths=all_imgs,
-
                     output_dir=str(outputs_dir),
-
                     model_id=model_id,
-
                     aspect_ratio=aspect_ratio,
-
                     label_prefix=label_prefix,
-
                     index=idx,
-
                 )
-
                 generated_batch.append(saved_path)
-
                 st.session_state.history.insert(0, saved_path)
-
             except Exception as e:
-
                 st.error(f"{idx}번째 컷 생성 중 오류: {e}")
-
-
 
             progress_bar.progress(idx / num_images)
 
